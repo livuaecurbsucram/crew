@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -83,7 +84,7 @@ def main() -> int:
     if args.command == "serve":
         from crew.server import create_server
 
-        create_server().run(
+        create_server(registration_token=os.getenv("CREW_REGISTRATION_TOKEN")).run(
             transport="streamable-http",
             host=args.host,
             port=args.port,

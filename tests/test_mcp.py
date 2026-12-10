@@ -29,7 +29,7 @@ async def test_mcp_search_exposes_ranked_actions_and_schema():
 
     async with Client(create_server(registry)) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-        assert set(tools) == {"search", "execute"}
+        assert set(tools) == {"search", "formulate", "execute"}
         assert tools["execute"].input_schema["properties"]["tree"]["type"] == "object"
 
         result = await client.call_tool("search", {"query": "normalize whitespace"})
@@ -145,7 +145,7 @@ async def test_crew_module_serves_streamable_http_mcp(http_mcp_url):
         async with client.listen(tools_list_changed=True) as subscription:
             assert subscription.honored.tools_list_changed is True
             tools = await client.list_tools()
-            assert {tool.name for tool in tools} == {"search", "execute"}
+            assert {tool.name for tool in tools} == {"search", "formulate", "execute"}
 
         search = await client.call_tool("search", {"query": "add integers", "limit": 1})
         assert search.structured_content["result"][0]["name"] == "add"

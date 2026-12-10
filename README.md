@@ -12,11 +12,19 @@ The project pins Python 3.15.3, the latest stable release at setup. [Python rele
 
 ## MCP tools
 
-`crew serve` exposes two tools over Streamable HTTP at
-`http://127.0.0.1:8000/mcp` by default. `search` ranks registered leaf
-names and descriptions and returns their argument schemas. `execute` validates
-the entire tree and starts a native MCP task. The task yields a tree-shaped
-result with the status of each visited node, along with leaf outputs and errors.
+`crew serve` exposes three tools over Streamable HTTP at
+`http://127.0.0.1:8000/mcp` by default.
+
+- `search` ranks registered leaves and returns their input schemas.
+- `formulate` turns a natural-language plan and optional named inputs into proposed trees,
+  ranked action matches, and a review or clarification for chat.
+- `execute` validates a tree and starts a native MCP task. The task returns the status
+  of each visited node, leaf results, and a top-level map of named outputs.
+
+In Open WebUI, configure a Streamable HTTP MCP connection to Crew and enable
+`formulate` for the chat. Provide the user’s goal as `plan` and any known values
+as `inputs`. Show the proposal or clarification in chat before starting
+execution. [Open WebUI MCP connections](https://docs.openwebui.com/features/extensibility/mcp/)
 
 Use a client that supports MCP 2026-07-28 and the tasks extension. FastMCP's client supports
 task submission, status, results, and cancellation. [FastMCP client tasks](https://gofastmcp.com/docs/clients/tasks)
@@ -64,6 +72,68 @@ model, and async handler to add a leaf. Pass `kind="condition"` for predicates.
 Pass the registry to `create_server()`, `Executor`, or the planning graph.
 The default catalog includes `echo`, `add`, `sleep`, and `equals`.
 
+The execution StateGraph accepts named `inputs`. Use a JSON object such as
+`{"$input": "quantity"}` in leaf arguments to read a supplied value. An action
+with `"save_as": "total"` publishes its successful result in the graph’s
+`outputs` map. A later leaf reads that result with `{"$output": "total"}`.
+Parallel branches can share inputs and previous results. Their named outputs
+become available after the parallel node completes.
+
+## External providers
+
+Crew stores external action definitions and invocation state in embedded
+SurrealDB using `mem://`. Docker Model Runner produces the action vectors with
+the 4-bit DWQ build of Qwen3-Embedding 8B. SurrealDB uses its HNSW index to retrieve candidates for
+each planning intent. Built-in leaves also appear in discovery.
+[SurrealDB vector indexes](https://surrealdb.com/docs/learn/data-models/vector-search/vector-indexes)
+
+Pull the embedding model, then start the server and example provider in separate
+terminals.
+
+```sh
+docker model pull huggingface.co/mlx-community/Qwen3-Embedding-8B-4bit-DWQ
+uv run crew serve
+```
+
+```sh
+uv run python examples/invoice_service.py --url http://127.0.0.1:8000
+```
+
+The example registers `invoice_total` and `render_invoice`. To try a sequence,
+pass the following arguments to `execute` with a task-capable MCP client.
+
+```json
+{
+  "inputs": {"quantity": 3},
+  "tree": {
+    "type": "sequence",
+    "children": [
+      {
+        "type": "action", "name": "invoice_total", "save_as": "total",
+        "args": {"quantity": {"$input": "quantity"}, "unit_cents": 400}
+      },
+      {
+        "type": "action", "name": "render_invoice", "save_as": "invoice",
+        "args": {"reference": "INV-10", "total_cents": {"$output": "total"}}
+      }
+    ]
+  }
+}
+```
+
+| Method and path | Contract |
+| --- | --- |
+| `POST /api/v1/providers` | Register a batch of `actions`. Each has a `name`, `description`, `input_schema`, and optional `output_schema`. Returns `provider_id` and a bearer `token`. |
+| `POST /api/v1/providers/{provider}/claim` | Use the provider token to claim an invocation. Returns its `id`, `action` and `input`, or `{"invocation": null}` when idle. |
+| `POST /api/v1/providers/{provider}/invocations/{id}/result` | Use the same token to submit `{"output": value}` or `{"error": "message"}`. |
+
+Configure `CREW_REGISTRATION_TOKEN` on the server and provider to require a
+bearer token when registering. Supply an optional high-entropy `provider_token` in
+the registration body to retry the same catalog and recover the same provider ID.
+The invoice example reads this value from `CREW_INVOICE_PROVIDER_TOKEN`. Providers
+register again after the Crew process restarts. Set `CREW_EMBEDDING_MODEL`, `CREW_EMBEDDING_URL`, and
+`CREW_EMBEDDING_DIMENSION` to use another Docker Model Runner embedding model.
+
 ## Plan with Docker Model Runner
 
 With Docker Model Runner's host endpoint enabled and
@@ -87,12 +157,16 @@ and any task IDs and results as JSON.
 Use `crew.planning.build_planning_graph()` to supply a chat model, registry,
 worker subgraph, or batch reviewer. `build_worker_graph()` also runs on its own
 for a single assignment. The Docker reviewer supports an injectable prompt
-renderer for models with different chat templates.
+renderer for models with different chat templates. `CREW_DMR_MODEL` and
+`CREW_DMR_URL` configure the chat model and endpoint used by `formulate`.
 
 ## Verification
 
 ```sh
 uv run --locked pytest
 uv run --locked ruff check src tests
-CREW_TEST_DMR=1 uv run --locked pytest tests/test_live_dmr.py
+CREW_TEST_DMR=1 uv run --locked pytest
 ```
+
+The live suite registers 64 seeded, randomized actions through the provider API,
+retrieves matches for a multi-step plan, and executes its selected actions over MCP.

@@ -1,6 +1,7 @@
 """Pluggable LangGraph planning and Docker Model Runner adapters."""
 
 from .contracts import (
+    ActionSearch,
     PlanInput,
     PlannedTree,
     PlanningError,
@@ -15,6 +16,7 @@ from .graph import build_planning_graph
 from .worker import build_worker_graph
 
 __all__ = [
+    "ActionSearch",
     "DMR_BASE_URL",
     "DMR_MODEL",
     "PlanInput",
