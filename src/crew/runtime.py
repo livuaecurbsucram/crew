@@ -1,6 +1,7 @@
 """Connect registered actions, the embedded database, and live invocations."""
 
 import asyncio
+import re
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -12,7 +13,16 @@ from openai import APIError
 from pydantic import JsonValue
 
 from crew.registry import ActionRegistry
+from crew.saved_trees import bind_saved_trees
 from crew.storage import Storage
+
+
+def _names_action(query: str, name: str) -> bool:
+    # Exact names identify a local action. An underscored name can also occur in a phrase.
+    query, name = query.strip().casefold(), name.casefold()
+    return query == name or (
+        "_" in name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", query) is not None
+    )
 
 
 class ProviderDeliveryConflict(RuntimeError):
@@ -44,6 +54,7 @@ class CrewRuntime:
 
     async def registry(self) -> ActionRegistry:
         registry = self.builtins.copy()
+        saved = await self.storage.saved_trees()
         for action in await self.storage.actions():
             registry.register_external(
                 action["name"],
@@ -52,36 +63,47 @@ class CrewRuntime:
                 self._handler(action["provider_id"], action["name"]),
                 output_schema=action.get("output_schema"),
             )
+        bind_saved_trees(registry, saved)
         return registry
 
     async def search(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
-        local = self.builtins.search(query, limit=limit)
+        local = self.builtins.search(query, limit=max(limit, len(self.builtins.catalog())))
+        by_name = {entry["name"] for entry in local if _names_action(query, entry["name"])}
         try:
-            external = await self.storage.search(query, limit=limit)
+            external, local_scores = await self.storage.search_with_local(
+                query,
+                limit=limit,
+                descriptions=(
+                    entry["description"] for entry in local if entry["name"] not in by_name
+                ),
+            )
         except APIError:
             if local:
-                return local
+                return local[:limit]
             raise
         if not external:
-            return local
+            return local[:limit]
 
-        return sorted(
-            [
-                *({**entry, "score": entry["score"] / (1 + entry["score"])} for entry in local),
-                *(
-                    {
-                        "name": entry["name"],
-                        "description": entry["description"],
-                        "kind": "action",
-                        "arguments": entry["input_schema"],
-                        "output_schema": entry.get("output_schema"),
-                        "score": entry["score"],
-                    }
-                    for entry in external
-                ),
-            ],
-            key=lambda entry: (-entry["score"], entry["name"]),
-        )[:limit]
+        # Compare cosine scores across sources. Use lexical rank only to break local ties.
+        ranked = []
+        for entry in local:
+            name = entry["name"]
+            if name in by_name:
+                ranked.append(((-1.0, 0, -entry["score"], name), {**entry, "score": 1.0}))
+            elif (score := local_scores.get(entry["description"])) is not None:
+                ranked.append(((-score, 2, -entry["score"], name), {**entry, "score": score}))
+        for entry in external:
+            result = {
+                "name": entry["name"],
+                "description": entry["description"],
+                "kind": "action",
+                "arguments": entry["input_schema"],
+                "output_schema": entry.get("output_schema"),
+                "score": entry["score"],
+            }
+            ranked.append(((-result["score"], 1, 0.0, result["name"]), result))
+        ranked.sort(key=lambda item: item[0])
+        return [entry for _, entry in ranked[:limit]]
 
     def _handler(
         self, provider: str, action: str

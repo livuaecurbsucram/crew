@@ -8,7 +8,54 @@ uv sync --locked
 uv run crew serve
 ```
 
-The project pins Python 3.15.3, the latest stable release at setup. [Python releases](https://www.python.org/downloads/source/)
+The project pins Python 3.15.3. [Python releases](https://www.python.org/downloads/source/)
+
+## Configure Crew
+
+Edit [crew.toml](crew.toml) for the MCP address and path, planner and embedding
+models and endpoints, timeouts, planner concurrency, storage, Open WebUI
+connections, and provider and operator credentials. Use `crew --config path/to/crew.toml serve`
+or set `CREW_CONFIG` to select a different file. Existing `CREW_DMR_*`,
+`CREW_EMBEDDING_*`, `CREW_REGISTRATION_TOKEN`, `CREW_CONTROL_TOKEN`, and
+`CREW_STORAGE_URL` environment overrides take precedence. Explicit CLI flags
+take precedence over the corresponding settings.
+
+The default file uses embedded SurrealKV at `.crew/data` relative to the TOML
+file. It stores action registrations, saved trees, collections, channel
+messages, invocation records, and LangGraph checkpoints for formulation and
+execution. Set `url = "mem://"` for a disposable database. FastMCP task status
+and active workers live in memory. A restart ends active tasks and preserves
+their graph checkpoints in the file-backed store.
+Use a fresh storage path when changing to an embedding model or dimension
+incompatible with the catalog's stored vectors.
+
+## Open WebUI
+
+Start Docker Model Runner with the models configured in `crew.toml`, then run
+the stack from the repository root.
+
+```sh
+docker compose up --build -d
+```
+
+Open `http://127.0.0.1:3000` and create the local administrator account on
+first launch. Compose registers the Crew MCP connection and selects the Crew
+chat model. Docker volumes hold the WebUI account data and the Crew database.
+The container resolves local Docker Model Runner through `host.docker.internal`.
+Set `CREW_WEBUI_PORT` or `CREW_MCP_PORT` to change the published host ports.
+When changing `server.port` inside the stack, set `CREW_MCP_CONTAINER_PORT` to
+match. Set `CREW_CONFIG_FILE` to mount a different local TOML file.
+
+1. Enter **Formulate a crew to add 19 and 23 with the add action. Save the result as sum.**
+2. The chat adapter calls the MCP `formulate` tool and displays the proposed tree
+   and review. Add named inputs by ending the message with a line beginning
+   with `Inputs:` followed by a JSON object. Use **Revise this crew to …** to
+   revise the proposal.
+3. Enter **Run this crew** after review. Crew starts one MCP task per tree and
+   streams the task IDs and results back to the chat. The example returns
+   `{"sum": 42}` in the named outputs.
+
+[Open WebUI MCP connections](https://docs.openwebui.com/features/extensibility/mcp/)
 
 ## MCP tools
 
@@ -20,11 +67,6 @@ The project pins Python 3.15.3, the latest stable release at setup. [Python rele
   ranked action matches, and a review or clarification for chat.
 - `execute` validates a tree and starts a native MCP task. The task returns the status
   of each visited node, leaf results, and a top-level map of named outputs.
-
-In Open WebUI, configure a Streamable HTTP MCP connection to Crew and enable
-`formulate` for the chat. Provide the user’s goal as `plan` and any known values
-as `inputs`. Show the proposal or clarification in chat before starting
-execution. [Open WebUI MCP connections](https://docs.openwebui.com/features/extensibility/mcp/)
 
 Use a client that supports MCP 2026-07-28 and the tasks extension. FastMCP's client supports
 task submission, status, results, and cancellation. [FastMCP client tasks](https://gofastmcp.com/docs/clients/tasks)
@@ -65,7 +107,7 @@ asyncio.run(main())
 | `retry` | `child`, `attempts` | Runs until the child succeeds or uses the total attempt count. |
 | `timeout` | `child`, `seconds` | Cancels the child subtree and fails when the deadline expires. |
 | `condition` | `name`, `args` | Calls a registered boolean predicate. |
-| `action` | `name`, `args` | Calls a registered handler and captures its JSON output. The boolean `false` and handler errors are failures. |
+| `action` | `name`, `args` | Calls a registered handler and captures its JSON output. Handler errors report failure. Local actions can use `false` as a failure signal. |
 
 Use `ActionRegistry.register()` with a name, description, Pydantic parameter
 model, and async handler to add a leaf. Pass `kind="condition"` for predicates.
@@ -79,11 +121,58 @@ with `"save_as": "total"` publishes its successful result in the graph’s
 Parallel branches can share inputs and previous results. Their named outputs
 become available after the parallel node completes.
 
+## Transform and query data
+
+- `data_transform` applies an ordered list of steps to JSON. Use `get` for a
+  nested path, `filter` for comparisons, `sort` for one or more keys, `count_by`
+  for frequencies, `project` for a new row shape, and `take` to bound the results.
+- `collection_write` appends JSON objects to a named collection. `collection_query`
+  runs a parameterized SurrealDB query against that collection. Supply field
+  paths, values, ordering, a limit, and an offset. Each result row is the stored
+  JSON object. Encode integers outside SurrealDB's decimal range as strings.
+
+While Crew is serving, run the passive packet capture example.
+
+```sh
+uv run python examples/packet_capture.py --demo
+uv run python examples/packet_capture.py \
+  --capture en0=/path/to/en0.pcap --capture en1=/path/to/en1.pcap \
+  --start 1796880000 --end 1796880300 --top 10
+```
+
+The example reads previously collected classic pcap files over the supplied
+Unix-time window and writes a summary for each interface. The tree queries
+SurrealDB for the interface with the most packets, extracts its address
+counts, and sorts them in descending order. The demo selects `demo1` and
+returns counts of 3, 2, and 1. [Packet capture example](examples/packet_capture.py)
+
+## Save and manage trees
+
+Set `server.control_token` in local configuration or supply
+`CREW_CONTROL_TOKEN`. MCP clients send the matching token using the
+`Crew-Control` HTTP header to discover and call the operator tools.
+The Open WebUI adapter sends the header for administrator commands.
+
+| Operator tool | Open WebUI command | Behavior |
+| --- | --- | --- |
+| `save_tree` | **Save this crew as my_tree** | Save a reviewed single-tree proposal with a name, description, and input and output schemas. |
+| `get_saved_tree` | **Show saved tree my_tree** | Inspect the stored tree and its contracts. |
+| `list_running_trees` | **Show running trees** | Show active task IDs, trees, and start times. |
+| `stop_trees` | **Stop tree ID** or **Stop all trees** | Cancel selected or all active executions and signal any connected providers running their actions. |
+
+To author a tree directly from chat, enter `Save tree` on a separate line
+followed by a JSON object with `name`, `description`, and `tree`. Add
+`input_schema` and `output_schema` when you want explicit contracts. Each saved
+tree becomes a named action, so another tree can call it with its own inputs
+and receive the child's named outputs. Crew embeds the description and includes
+it in planning retrieval. Save revisions under a new name to preserve the
+behavior of existing callers.
+
 ## Channels between trees
 
 Submit each tree as its own MCP `execute` task. One tree can wait on a channel
 while another sends data. Channels are FIFO queues in the server's embedded
-in-memory SurrealDB instance and last for the life of the Crew process. A
+SurrealDB instance. A
 receive removes at most one message. When several receivers wait on the same
 channel, each message goes to one receiver.
 
@@ -120,10 +209,12 @@ trees and give them the same channel name.
 ## External providers
 
 Crew stores external action definitions and invocation state in embedded
-SurrealDB using `mem://`. Docker Model Runner produces the action vectors with
+SurrealDB. Docker Model Runner produces the action vectors with
 the 4-bit DWQ build of Qwen3-Embedding 8B. SurrealDB uses its HNSW index to
 retrieve candidates for each planning intent. Crew embeds action descriptions in batches
-of up to 64. Built-in leaves also appear in discovery.
+of up to 64. In a mixed catalog, Crew scores lexical matches from the built-in
+catalog with the same cosine similarity used for external actions and saved
+trees. An explicit built-in action name takes precedence.
 [SurrealDB vector indexes](https://surrealdb.com/docs/learn/data-models/vector-search/vector-indexes)
 
 Pull the embedding model, then start the server and example provider in separate
@@ -181,11 +272,12 @@ high-entropy `provider_token` and action catalog to recover the provider ID.
 The invoice example reads that token from `CREW_INVOICE_PROVIDER_TOKEN`.
 
 Configure `CREW_REGISTRATION_TOKEN` on the server and provider to require a
-bearer token on the WebSocket handshake. The existing HTTP registration,
-claim, and result endpoints support polling providers. An active WebSocket owns
-delivery for its provider. Providers register again after the Crew process
-restarts. Set `CREW_EMBEDDING_MODEL`, `CREW_EMBEDDING_URL`, and
-`CREW_EMBEDDING_DIMENSION` to use another Docker Model Runner embedding model.
+bearer token on the WebSocket handshake. HTTP registration, claim, and result
+endpoints support polling providers. They can check cancellation with
+`GET /api/v1/providers/{provider}/invocations/{invocation_id}` using their
+provider bearer token. An active WebSocket owns delivery for its provider.
+Reconnect and register again after Crew restarts. The file-backed catalog
+preserves the registration for the same token and action definitions.
 
 A connected provider can also call `await provider.channel_send(name, value)`
 and `await provider.channel_receive(name, timeout_seconds=15)`. The same queues
@@ -246,9 +338,9 @@ renderer for models with different chat templates. `CREW_DMR_MODEL` and
 ## Verification
 
 ```sh
-uv run --locked pytest
-uv run --locked ruff check src tests
-CREW_TEST_DMR=1 uv run --locked pytest
+uv run --locked pytest tests
+uv run --locked ruff check src tests examples docker
+CREW_TEST_DMR=1 uv run --locked pytest tests
 ```
 
 The live suite registers 256 test-only actions across 16 operational areas

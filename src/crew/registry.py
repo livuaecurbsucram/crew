@@ -66,6 +66,7 @@ class RegisteredAction:
     parameters: type[BaseModel] | Draft202012Validator
     handler: Callable[[Any], Awaitable[JsonValue]]
     output_schema: Draft202012Validator | None = None
+    false_is_failure: bool = True
 
     @property
     def is_external(self) -> bool:
@@ -166,11 +167,19 @@ class ActionRegistry:
         handler: Callable[[Parameters], Awaitable[JsonValue]],
         *,
         kind: LeafKind = "action",
+        false_is_failure: bool = True,
     ) -> None:
         self._check_registration(name, description, handler)
         if kind not in ("action", "condition"):
             raise ValueError(f"Invalid leaf kind {kind!r}")
-        self._entries[name] = RegisteredAction(name, description, kind, parameters, handler)
+        self._entries[name] = RegisteredAction(
+            name,
+            description,
+            kind,
+            parameters,
+            handler,
+            false_is_failure=kind == "condition" or false_is_failure,
+        )
 
     def register_external(
         self,

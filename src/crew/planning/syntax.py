@@ -27,6 +27,15 @@ Leaves and data
   containing exactly that key. Parallel branches can use results from earlier
   steps. Their sibling results become available after the parallel node finishes.
 
+Data operations
+- When available, data_transform applies steps such as get, filter, count_by,
+  sort, project, and take to a JSON value. Paths are arrays of object keys or
+  array indices. An empty path selects the value itself.
+- Use collection_write to append records and collection_query for scoped
+  filters and sorting. A query returns an array of stored records.
+- A saved tree is a named action. Pass its declared inputs in args. Its
+  result is the map of named outputs from that tree.
+
 Example with an ordered step and a fallback
 {
   "type": "selector",

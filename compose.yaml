@@ -1,0 +1,68 @@
+services:
+  crew:
+    build: .
+    image: crew-local
+    command: ["crew", "serve", "--host", "0.0.0.0"]
+    environment:
+      CREW_CONFIG: /config/crew.toml
+      CREW_CONTAINER_NETWORK: "1"
+      CREW_CONTROL_TOKEN: "${CREW_CONTROL_TOKEN:-}"
+      CREW_REGISTRATION_TOKEN: "${CREW_REGISTRATION_TOKEN:-}"
+      CREW_DMR_MODEL: "${CREW_DMR_MODEL:-}"
+      CREW_DMR_URL: "${CREW_DMR_URL:-}"
+      CREW_EMBEDDING_MODEL: "${CREW_EMBEDDING_MODEL:-}"
+      CREW_EMBEDDING_URL: "${CREW_EMBEDDING_URL:-}"
+      CREW_EMBEDDING_DIMENSION: "${CREW_EMBEDDING_DIMENSION:-}"
+      CREW_STORAGE_URL: "${CREW_STORAGE_URL:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - "${CREW_CONFIG_FILE:-./crew.toml}:/config/crew.toml:ro"
+      - crew-data:/config/.crew
+    ports:
+      - "127.0.0.1:${CREW_MCP_PORT:-8000}:${CREW_MCP_CONTAINER_PORT:-8000}"
+
+  crew-chat:
+    image: crew-local
+    pull_policy: never
+    command: ["python", "-m", "crew.openwebui"]
+    environment:
+      CREW_CONFIG: /config/crew.toml
+      CREW_CONTAINER_NETWORK: "1"
+      CREW_CONTROL_TOKEN: "${CREW_CONTROL_TOKEN:-}"
+    depends_on:
+      - crew
+    volumes:
+      - "${CREW_CONFIG_FILE:-./crew.toml}:/config/crew.toml:ro"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.14.0-slim
+    command: ["python", "/config/openwebui.py"]
+    environment:
+      CREW_CONTROL_TOKEN: "${CREW_CONTROL_TOKEN:-}"
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_PERSISTENT_CONFIG: "false"
+      ENABLE_FORWARD_USER_INFO_HEADERS: "true"
+      ENABLE_TITLE_GENERATION: "false"
+      ENABLE_TAGS_GENERATION: "false"
+      ENABLE_FOLLOW_UP_GENERATION: "false"
+      ENABLE_AUTOCOMPLETE_GENERATION: "false"
+      ENABLE_OPENAI_API: "true"
+      ENABLE_SIGNUP: "false"
+      OFFLINE_MODE: "true"
+      WEBUI_NAME: Crew
+      WEBUI_SECRET_KEY_FILE: /app/backend/data/.webui_secret_key
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - crew-chat
+    volumes:
+      - "${CREW_CONFIG_FILE:-./crew.toml}:/config/crew.toml:ro"
+      - ./docker/openwebui.py:/config/openwebui.py:ro
+      - open-webui-data:/app/backend/data
+    ports:
+      - "127.0.0.1:${CREW_WEBUI_PORT:-3000}:8080"
+
+volumes:
+  crew-data:
+  open-webui-data:

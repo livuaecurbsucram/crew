@@ -8,6 +8,7 @@ from typing import Annotated, NotRequired
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable, RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -91,12 +92,18 @@ def build_planning_graph(
     reviewer: TreeReviewer | None = None,
     search: ActionSearch | None = None,
     search_limit: int = 6,
+    max_attempts: int = 2,
+    checkpointer: BaseCheckpointSaver | None = None,
 ) -> CompiledStateGraph[PlanningState, None, PlanInput, PlanOutput]:
     """Compile a supervisor with optional action retrieval, worker, and reviewer."""
     if search_limit < 1:
         raise ValueError("search_limit must be positive")
 
-    planner = worker if worker is not None else build_worker_graph(model, registry)
+    planner = (
+        worker
+        if worker is not None
+        else build_worker_graph(model, registry, max_attempts=max_attempts)
+    )
     catalog = (
         {action["name"]: action for action in registry.catalog()} if search is not None else {}
     )
@@ -253,4 +260,4 @@ def build_planning_graph(
         graph.add_edge("collect", "review")
         graph.add_edge("review", END)
 
-    return graph.compile(name="crew_planning")
+    return graph.compile(name="crew_planning", checkpointer=checkpointer)

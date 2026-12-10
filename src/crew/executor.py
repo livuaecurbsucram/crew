@@ -142,7 +142,8 @@ class Executor:
                 status="failure",
                 error=f"{type(exc).__name__}: {exc}",
             )
-        status: Status = "failure" if value is False and not entry.is_external else "success"
+        failed = value is False and entry.false_is_failure and not entry.is_external
+        status: Status = "failure" if failed else "success"
         if status == "success" and isinstance(node, Action) and node.save_as is not None:
             data.outputs[node.save_as] = output
         return NodeResult(node_type=node.type, name=node.name, status=status, output=output)

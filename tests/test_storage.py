@@ -103,6 +103,29 @@ async def test_duplicate_name_cannot_partially_register_provider():
 
 
 @pytest.mark.anyio
+async def test_storage_restart_preserves_catalog_and_settles_abandoned_invocations(tmp_path):
+    url = f"surrealkv://{tmp_path / 'restart'}"
+    async with Storage(TestEmbedder(), url=url) as store:
+        await store.register("provider", "hash", [action("work", "phrase classifier")])
+        running = await store.enqueue("provider", "work", {})
+        assert (await store.claim("provider"))["id"] == running
+        pending = await store.enqueue("provider", "work", {})
+
+    async with Storage(TestEmbedder(), url=url) as store:
+        assert await store.token_hash("provider") == "hash"
+        assert (await store.search("assign a category", limit=1))[0]["name"] == "work"
+        assert await store.claim("provider") is None
+        for identifier in (running, pending):
+            assert await store.invocation("provider", identifier) == {
+                "action": "work",
+                "status": "failed",
+                "error": "Crew restarted",
+            }
+        fresh = await store.enqueue("provider", "work", {})
+        assert (await store.claim("provider"))["id"] == fresh
+
+
+@pytest.mark.anyio
 async def test_invocation_claim_is_exclusive_and_actions_are_owner_scoped():
     async with Storage(TestEmbedder()) as store:
         await store.register("owner", "a", [action("work", "sleep timer")])

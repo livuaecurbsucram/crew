@@ -20,7 +20,7 @@ def anyio_backend() -> str:
 def http_mcp_url(free_tcp_port: int) -> Iterator[str]:
     host, port = "127.0.0.1", free_tcp_port
     command = [sys.executable, "-m", "crew", "serve", "--port", str(port)]
-    environment = dict(os.environ, FASTMCP_DOCKET_URL="memory://")
+    environment = dict(os.environ, FASTMCP_DOCKET_URL="memory://", CREW_STORAGE_URL="mem://")
 
     with tempfile.TemporaryFile(dir=os.getenv("PANE_SCRATCH_DIR")) as log:
         process = subprocess.Popen(

@@ -1,7 +1,10 @@
 """Chat-facing preparation of behavior trees for later execution."""
 
 from typing import Literal
+from uuid import uuid4
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field, JsonValue
 
 from crew.planning import ActionSearch, TreeReviewer, build_planning_graph
@@ -34,6 +37,10 @@ async def formulate(
     search: ActionSearch,
     inputs: dict[str, JsonValue] | None = None,
     reviewer: TreeReviewer | None = None,
+    concurrency: int = 4,
+    search_limit: int = 6,
+    max_attempts: int = 2,
+    checkpointer: BaseCheckpointSaver | None = None,
 ) -> FormulationResult:
     """Resolve a chat request into trees that use the available action catalog."""
     values = {} if inputs is None else inputs
@@ -44,11 +51,20 @@ async def formulate(
             inputs=values,
         )
 
-    graph = build_planning_graph(model, registry, search=search, reviewer=reviewer)
+    graph = build_planning_graph(
+        model,
+        registry,
+        search=search,
+        reviewer=reviewer,
+        search_limit=search_limit,
+        max_attempts=max_attempts,
+        checkpointer=checkpointer,
+    )
+    config: RunnableConfig = {"max_concurrency": concurrency}
+    if checkpointer is not None:
+        config["configurable"] = {"thread_id": f"plan:{uuid4().hex}"}
     try:
-        result = await graph.ainvoke(
-            {"plan": plan, "inputs": values}, config={"max_concurrency": 4}
-        )
+        result = await graph.ainvoke({"plan": plan, "inputs": values}, config=config)
     except PlanningError as exc:
         return FormulationResult(status="unavailable", summary=str(exc), inputs=values)
     if question := result.get("question"):

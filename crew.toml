@@ -1,0 +1,35 @@
+[server]
+host = "127.0.0.1"
+port = 8000
+path = "/mcp"
+invocation_timeout = 60
+# Set control_token locally or supply CREW_CONTROL_TOKEN before using operator tools.
+# Set registration_token or CREW_REGISTRATION_TOKEN to restrict provider registration.
+
+[planner]
+model = "local/qwen3.8-27b:mxfp4"
+base_url = "http://127.0.0.1:12434/engines/v1"
+timeout = 180
+concurrency = 4
+search_limit = 6
+max_attempts = 2
+# mcp_url = "http://127.0.0.1:8000/mcp"
+# api_key = "..."
+
+[embeddings]
+model = "huggingface.co/mlx-community/Qwen3-Embedding-8B-4bit-DWQ"
+base_url = "http://127.0.0.1:12434/engines/v1"
+dimension = 4096
+timeout = 180
+# api_key = "..."
+
+[storage]
+url = "surrealkv://.crew/data"
+
+[openwebui]
+# Set these URLs when connecting to services outside this Compose stack.
+# mcp_url = "http://crew:8000/mcp"
+# chat_api_url = "http://crew-chat:8081/v1"
+chat_host = "0.0.0.0"
+chat_port = 8081
+timeout = 300

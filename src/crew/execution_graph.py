@@ -2,6 +2,8 @@
 
 from typing import NotRequired, TypedDict
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import Field, JsonValue
@@ -33,6 +35,8 @@ class ExecutionOutcome(NodeResult):
 
 def build_execution_graph(
     registry: ActionRegistry,
+    *,
+    checkpointer: BaseCheckpointSaver | None = None,
 ) -> CompiledStateGraph[ExecutionState, None, ExecutionInput, ExecutionOutput]:
     """Build a reusable graph for validated execution and named outputs."""
     executor = Executor(registry)
@@ -52,13 +56,15 @@ def build_execution_graph(
     graph.add_edge(START, "validate")
     graph.add_edge("validate", "execute")
     graph.add_edge("execute", END)
-    return graph.compile(name="crew_execution")
+    return graph.compile(name="crew_execution", checkpointer=checkpointer)
 
 
 async def execute_tree(
     graph: CompiledStateGraph[ExecutionState, None, ExecutionInput, ExecutionOutput],
     tree: object,
     inputs: dict[str, JsonValue] | None = None,
+    *,
+    config: RunnableConfig | None = None,
 ) -> ExecutionOutcome:
-    state = await graph.ainvoke({"tree": tree, "inputs": {} if inputs is None else inputs})
+    state = await graph.ainvoke({"tree": tree, "inputs": {} if inputs is None else inputs}, config)
     return ExecutionOutcome(**state["result"].model_dump(), outputs=state["outputs"])

@@ -151,17 +151,23 @@ async def test_failed_and_cancelled_external_invocations():
 
             task = await call_tool_task(mcp, "execute", {"tree": tree})
             invocation = await claim(http, provider, headers)
+            state_path = f"{provider}/invocations/{invocation['id']}"
+            state = await http.get(state_path, headers=headers)
+            assert state.json() == {"status": "running"}
+            assert (await http.get(state_path)).status_code == 401
             await task.cancel()
             assert (await task.wait()).status == "cancelled"
-            path = f"{provider}/invocations/{invocation['id']}/result"
             async with asyncio.timeout(5):
-                # An invalid output cannot finish an invocation awaiting cancellation.
                 while True:
-                    response = await http.post(path, headers=headers, json={"output": 123})
-                    if response.status_code == 409:
+                    state = await http.get(state_path, headers=headers)
+                    assert state.status_code == 200, state.text
+                    if state.json() == {"status": "cancelled"}:
                         break
-                    assert response.status_code == 422, response.text
                     await asyncio.sleep(0.01)
+            response = await http.post(
+                f"{state_path}/result", headers=headers, json={"output": "late"}
+            )
+            assert response.status_code == 409
 
 
 @pytest.mark.anyio

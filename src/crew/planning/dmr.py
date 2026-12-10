@@ -37,6 +37,7 @@ def make_dmr_model(
     *,
     model: str = DMR_MODEL,
     base_url: str = DMR_BASE_URL,
+    api_key: str = "docker-model-runner",
     timeout: float = 180,
 ) -> ChatModel:
     """Create a LangChain chat model targeting Docker's OpenAI-compatible API."""
@@ -44,7 +45,7 @@ def make_dmr_model(
         model,
         model_provider="openai",
         base_url=base_url,
-        api_key="docker-model-runner",
+        api_key=api_key,
         use_responses_api=False,
         temperature=0,
         timeout=timeout,
@@ -67,6 +68,7 @@ def make_dmr_reviewer(
     *,
     model: str = DMR_MODEL,
     base_url: str = DMR_BASE_URL,
+    api_key: str = "docker-model-runner",
     timeout: float = 180,
     render_prompt: Callable[[str, str], str] = qwen_review_prompt,
     stop: Sequence[str] = ("<|im_end|>",),
@@ -88,7 +90,7 @@ def make_dmr_reviewer(
         ]
         async with AsyncOpenAI(
             base_url=base_url,
-            api_key="docker-model-runner",
+            api_key=api_key,
             timeout=timeout,
             max_retries=1,
         ) as client:

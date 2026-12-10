@@ -32,6 +32,7 @@ class DMREmbedder:
         model: str = DEFAULT_EMBEDDING_MODEL,
         *,
         base_url: str = DEFAULT_EMBEDDING_URL,
+        api_key: str = "docker-model-runner",
         dimension: int = DEFAULT_EMBEDDING_DIMENSION,
         timeout: float = 180.0,
     ) -> None:
@@ -39,6 +40,7 @@ class DMREmbedder:
             raise ValueError("Embedding dimension must be a positive integer")
         self.model = model
         self.base_url = base_url
+        self.api_key = api_key
         self.dimension = dimension
         self.timeout = timeout
 
@@ -62,7 +64,7 @@ class DMREmbedder:
             return []
         vectors = []
         async with AsyncOpenAI(
-            api_key="docker-model-runner",
+            api_key=self.api_key,
             base_url=self.base_url,
             timeout=self.timeout,
             max_retries=1,

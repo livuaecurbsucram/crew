@@ -5,12 +5,15 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
+from fastmcp.server.middleware.authorization import AuthMiddleware
 from fastmcp.utilities.tasks import TaskConfig
 from fastmcp_tasks import TasksExtension
+from fastmcp_tasks.context import get_task_context
 from mcp_types import CallToolRequestParams
 from openai import APIError
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -19,17 +22,21 @@ from starlette.websockets import WebSocket
 
 from crew.builtins import default_registry
 from crew.channels import Channels, register_channel_actions
+from crew.config import CrewConfig
+from crew.control import CONTROL_TAG, RunningTree, RunningTrees, control_access
+from crew.data import register_data_actions
 from crew.embeddings import DMREmbedder, Embedder
 from crew.execution_graph import ExecutionOutcome, build_execution_graph, execute_tree
 from crew.external import make_provider_socket, register_external_routes
 from crew.formulation import FormulationResult
 from crew.formulation import formulate as formulate_plan
-from crew.planning import DMR_BASE_URL, DMR_MODEL, make_dmr_model, make_dmr_reviewer
+from crew.planning import make_dmr_model, make_dmr_reviewer
 from crew.planning.contracts import ChatModel, TreeReviewer
 from crew.planning.syntax import TREE_SYNTAX_GUIDE
 from crew.provider import PROVIDER_PATH
 from crew.registry import ActionRegistry
 from crew.runtime import CrewRuntime
+from crew.saved_trees import register_saved_tree_tools
 from crew.storage import Storage
 from crew.tree import validate_tree
 
@@ -76,18 +83,49 @@ def create_server(
     planning_model: ChatModel | None = None,
     reviewer: TreeReviewer | None = None,
     registration_token: str | None = None,
-    invocation_timeout: float = 60,
+    control_token: str | None = None,
+    invocation_timeout: float | None = None,
+    storage_url: str | None = None,
+    settings: CrewConfig | None = None,
 ) -> FastMCP:
-    """Create a server with one in-memory action catalog and invocation store."""
-    storage = Storage(embedder if embedder is not None else DMREmbedder.from_env())
+    """Create a server backed by an embedded catalog and graph checkpoint store."""
+    config = settings if settings is not None else CrewConfig()
+    if embedder is None:
+        if settings is None:
+            embedder = DMREmbedder.from_env()
+        else:
+            embeddings = config.embeddings
+            embedder = DMREmbedder(
+                embeddings.model,
+                base_url=embeddings.base_url,
+                dimension=embeddings.dimension,
+                api_key=embeddings.api_key.get_secret_value(),
+                timeout=embeddings.timeout,
+            )
+    storage = Storage(embedder, url=storage_url or config.storage.url)
+    if registration_token is None and config.server.registration_token is not None:
+        registration_token = config.server.registration_token.get_secret_value()
+    if control_token is None and config.server.control_token is not None:
+        control_token = config.server.control_token.get_secret_value()
+
     channels = Channels(storage)
     actions = registry.copy() if registry is not None else default_registry()
     register_channel_actions(actions, channels)
-    runtime = CrewRuntime(actions, storage, invocation_timeout=invocation_timeout)
+    register_data_actions(actions, storage)
+    runtime = CrewRuntime(
+        actions,
+        storage,
+        invocation_timeout=(
+            config.server.invocation_timeout if invocation_timeout is None else invocation_timeout
+        ),
+    )
+    runs = RunningTrees()
+    checkpointer = storage.checkpointer()
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
         async with storage:
+            await checkpointer.setup()
             yield {}
 
     server = CrewServer(
@@ -98,9 +136,25 @@ def create_server(
             runtime, registration_token=registration_token, channels=channels
         ),
     )
+    server.add_middleware(AuthMiddleware(control_access(control_token)))
     server.add_middleware(ExecutionValidation(runtime))
     server.add_extension(TasksExtension(url="memory://"))
     register_external_routes(server, runtime, registration_token=registration_token)
+    register_saved_tree_tools(server, storage, runtime.registry)
+
+    @server.tool(tags={CONTROL_TAG})
+    async def list_running_trees() -> list[RunningTree]:
+        """List running behavior trees with their execution IDs and start times."""
+        return runs.list()
+
+    @server.tool(tags={CONTROL_TAG})
+    async def stop_trees(
+        run_ids: Annotated[
+            list[str] | None, Field(description="Execution IDs to stop. Omit to stop every tree.")
+        ] = None,
+    ) -> list[str]:
+        """Request cancellation of selected running trees or all running trees."""
+        return runs.stop(run_ids)
 
     @server.resource("crew://behavior-tree-syntax", mime_type="text/plain")
     def behavior_tree_syntax() -> str:
@@ -133,10 +187,16 @@ def create_server(
         actions, proposed behavior trees, and a plain-language summary or a
         clarification question. Show the proposal to the user for review.
         """
-        model_settings = {
-            "model": os.getenv("CREW_DMR_MODEL", DMR_MODEL),
-            "base_url": os.getenv("CREW_DMR_URL", DMR_BASE_URL),
-        }
+        planner = config.planner
+        model_settings = dict(
+            model=planner.model,
+            base_url=planner.base_url,
+            timeout=planner.timeout,
+            api_key=planner.api_key.get_secret_value(),
+        )
+        if settings is None:
+            model_settings["model"] = os.getenv("CREW_DMR_MODEL", planner.model)
+            model_settings["base_url"] = os.getenv("CREW_DMR_URL", planner.base_url)
         model = planning_model if planning_model is not None else make_dmr_model(**model_settings)
         batch_review = reviewer
         if batch_review is None and planning_model is None:
@@ -149,6 +209,10 @@ def create_server(
                 search=runtime.search,
                 inputs=inputs,
                 reviewer=batch_review,
+                concurrency=planner.concurrency,
+                search_limit=planner.search_limit,
+                max_attempts=planner.max_attempts,
+                checkpointer=checkpointer,
             )
         except APIError:
             return FormulationResult(
@@ -173,8 +237,13 @@ def create_server(
         references. Use formulate to prepare trees from natural language.
         """
         try:
-            graph = build_execution_graph(await runtime.registry())
-            return await execute_tree(graph, tree, inputs)
+            task = get_task_context()
+            run_id = task.task_id if task is not None else uuid4().hex
+            with runs.track(run_id, tree):
+                graph = build_execution_graph(await runtime.registry(), checkpointer=checkpointer)
+                return await execute_tree(
+                    graph, tree, inputs, config={"configurable": {"thread_id": f"execute:{run_id}"}}
+                )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 

@@ -259,6 +259,20 @@ def register_external_routes(
         return JSONResponse({"invocation": invocation})
 
     @server.custom_route(
+        "/api/v1/providers/{provider}/invocations/{invocation_id}", methods=["GET"]
+    )
+    async def invocation_status(request: Request) -> Response:
+        provider = request.path_params["provider"]
+        if not await authorized(request, provider):
+            return _error(401, "Invalid provider credentials")
+        invocation = await runtime.storage.invocation(
+            provider, request.path_params["invocation_id"]
+        )
+        if invocation is None:
+            return _error(404, "Invocation not found")
+        return JSONResponse({"status": invocation["status"]})
+
+    @server.custom_route(
         "/api/v1/providers/{provider}/invocations/{invocation_id}/result", methods=["POST"]
     )
     async def submit_result(request: Request) -> Response:
