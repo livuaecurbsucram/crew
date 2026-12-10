@@ -1,60 +1,152 @@
-"""Expose the action catalog and behavior-tree executor over MCP."""
+"""Serve action discovery, chat formulation, and execution over MCP."""
 
+import os
+from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.utilities.tasks import TaskConfig
 from fastmcp_tasks import TasksExtension
-from pydantic import AfterValidator, Field
+from mcp_types import CallToolRequestParams
+from openai import APIError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from crew.builtins import default_registry
-from crew.executor import Executor, NodeResult
+from crew.embeddings import DMREmbedder, Embedder
+from crew.execution_graph import ExecutionOutcome, build_execution_graph, execute_tree
+from crew.external import register_external_routes
+from crew.formulation import FormulationResult
+from crew.formulation import formulate as formulate_plan
+from crew.planning import DMR_BASE_URL, DMR_MODEL, make_dmr_model, make_dmr_reviewer
+from crew.planning.contracts import ChatModel, TreeReviewer
 from crew.registry import ActionRegistry
+from crew.runtime import CrewRuntime
+from crew.storage import Storage
 from crew.tree import validate_tree
 
 
-def create_server(registry: ActionRegistry | None = None) -> FastMCP:
-    """Create the MCP server with the supplied registry of executable leaves."""
-    if registry is None:
-        registry = default_registry()
+class ExecutionRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
 
-    server = FastMCP("crew", version=version("crew"))
-    server.add_extension(TasksExtension())
-    executor = Executor(registry)
+    tree: dict[str, JsonValue]
+    inputs: dict[str, JsonValue] | None = None
 
-    def validate_submission(tree: dict[str, Any]) -> dict[str, Any]:
-        # FastMCP validates the tool signature before creating a task.
-        validate_tree(tree, registry)
-        return tree
+
+class ExecutionValidation(Middleware):
+    def __init__(self, runtime: CrewRuntime) -> None:
+        self.runtime = runtime
+
+    async def on_call_tool(self, context: MiddlewareContext[CallToolRequestParams], call_next):
+        # Validate against current registrations before the native task extension enqueues.
+        if context.message.name == "execute":
+            try:
+                request = ExecutionRequest.model_validate(context.message.arguments or {})
+                validate_tree(
+                    request.tree, await self.runtime.registry(), inputs=request.inputs or {}
+                )
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+        return await call_next(context)
+
+
+def create_server(
+    registry: ActionRegistry | None = None,
+    *,
+    embedder: Embedder | None = None,
+    planning_model: ChatModel | None = None,
+    reviewer: TreeReviewer | None = None,
+    registration_token: str | None = None,
+    invocation_timeout: float = 60,
+) -> FastMCP:
+    """Create a server with one in-memory action catalog and invocation store."""
+    storage = Storage(embedder if embedder is not None else DMREmbedder.from_env())
+    runtime = CrewRuntime(
+        registry if registry is not None else default_registry(),
+        storage,
+        invocation_timeout=invocation_timeout,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP):
+        async with storage:
+            yield {}
+
+    server = FastMCP("crew", version=version("crew"), lifespan=lifespan)
+    server.add_middleware(ExecutionValidation(runtime))
+    server.add_extension(TasksExtension(url="memory://"))
+    register_external_routes(server, runtime, registration_token=registration_token)
 
     @server.tool
-    def search(query: str, limit: Annotated[int, Field(ge=1)] = 10) -> list[dict[str, Any]]:
-        """Rank registered leaves by relevance and return their argument schemas."""
+    async def search(query: str, limit: Annotated[int, Field(ge=1)] = 10) -> list[dict[str, Any]]:
+        """Discover relevant Crew actions and conditions and their argument schemas."""
         try:
-            return registry.search(query, limit=limit)
+            return await runtime.search(query, limit=limit)
+        except APIError as exc:
+            raise ToolError("Docker Model Runner could not embed the action search query") from exc
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+    @server.tool
+    async def formulate(
+        plan: Annotated[
+            str, Field(description="The user's goal and constraints in natural language")
+        ],
+        inputs: Annotated[
+            dict[str, JsonValue] | None,
+            Field(description="Named input values supplied by the user"),
+        ] = None,
+    ) -> FormulationResult:
+        """Prepare a Crew plan for discussion in chat.
+
+        Use this when the user describes work in natural language. Return relevant
+        actions, proposed behavior trees, and a plain-language summary or a
+        clarification question. Show the proposal to the user for review.
+        """
+        model_settings = {
+            "model": os.getenv("CREW_DMR_MODEL", DMR_MODEL),
+            "base_url": os.getenv("CREW_DMR_URL", DMR_BASE_URL),
+        }
+        model = planning_model if planning_model is not None else make_dmr_model(**model_settings)
+        batch_review = reviewer
+        if batch_review is None and planning_model is None:
+            batch_review = make_dmr_reviewer(**model_settings)
+        try:
+            return await formulate_plan(
+                plan,
+                await runtime.registry(),
+                model=model,
+                search=runtime.search,
+                inputs=inputs,
+                reviewer=batch_review,
+            )
+        except APIError:
+            return FormulationResult(
+                status="unavailable",
+                summary="Docker Model Runner is temporarily unavailable. Retry the plan shortly.",
+                inputs=inputs or {},
+            )
+
     @server.tool(task=TaskConfig(mode="required"))
     async def execute(
-        tree: Annotated[
-            dict[str, Any],
-            Field(description="Root node of the behavior tree."),
-            AfterValidator(validate_submission),
-        ],
-    ) -> NodeResult:
-        """Validate and execute a behavior tree as a trackable MCP task.
+        tree: Annotated[dict[str, JsonValue], Field(description="Root node of the behavior tree")],
+        inputs: Annotated[
+            dict[str, JsonValue] | None,
+            Field(description="Values referenced by $input in the tree"),
+        ] = None,
+    ) -> ExecutionOutcome:
+        """Validate and run a behavior tree as a trackable MCP task.
 
-        Supply a JSON object with a `type` on every node. Sequence, selector and
-        parallel nodes take `children`. Inverter, retry and timeout nodes take a
-        `child`. Retry also takes `attempts`, and timeout takes `seconds`.
-        Action and condition nodes take a registered `name` and `args`.
-        Use search to discover available leaves and their arguments.
+        Every node has a type. Sequence, selector, and parallel use children.
+        Inverter, retry, and timeout use child. Leaves take a registered name
+        and args. An action can name its output with save_as for later $output
+        references. Use formulate to prepare trees from natural language.
         """
         try:
-            return await executor.execute(tree)
+            graph = build_execution_graph(await runtime.registry())
+            return await execute_tree(graph, tree, inputs)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
