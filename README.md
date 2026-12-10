@@ -12,25 +12,26 @@ The project pins Python 3.15.3, the latest stable release at setup. [Python rele
 
 ## MCP tools
 
-`crew serve` uses stdio and exposes two tools. `search` ranks registered leaf
+`crew serve` exposes two tools over Streamable HTTP at
+`http://127.0.0.1:8000/mcp` by default. `search` ranks registered leaf
 names and descriptions and returns their argument schemas. `execute` validates
 the entire tree and starts a native MCP task. The task yields a tree-shaped
 result with the status of each visited node, along with leaf outputs and errors.
 
-Use a client that negotiates the MCP tasks extension. FastMCP's client supports
+Use a client that supports MCP 2026-07-28 and the tasks extension. FastMCP's client supports
 task submission, status, results, and cancellation. [FastMCP client tasks](https://gofastmcp.com/docs/clients/tasks)
 
 ```python
 import asyncio
 
 from fastmcp import Client
-from fastmcp.client.transports import StdioTransport
+from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp_tasks import call_tool_task
 
 
 async def main():
-    transport = StdioTransport(command="uv", args=["run", "--locked", "crew", "serve"])
-    async with Client(transport) as client:
+    transport = StreamableHttpTransport("http://127.0.0.1:8000/mcp")
+    async with Client(transport, mode="2026-07-28") as client:
         matches = await client.call_tool("search", {"query": "add integers", "limit": 1})
         print(matches.structured_content)
         task = await call_tool_task(
@@ -67,7 +68,9 @@ The default catalog includes `echo`, `add`, `sleep`, and `equals`.
 
 With Docker Model Runner's host endpoint enabled and
 `local/qwen3.8-27b:mxfp4` available, run the planner against a file or pipe a
-plan through stdin. [Docker Model Runner API](https://docs.docker.com/ai/model-runner/api-reference/)
+plan through standard input. Start `crew serve` in another terminal before
+running with `--execute`. Pass `--mcp-url` when the server uses a different URL.
+[Docker Model Runner API](https://docs.docker.com/ai/model-runner/api-reference/)
 
 ```sh
 printf '%s\n' 'Use two independent trees. One echoes "hello from crew". The other computes 19 + 23 with add.' |

@@ -9,6 +9,10 @@ from typing import Any
 
 from crew.builtins import default_registry
 
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+DEFAULT_PATH = "/mcp"
+
 
 async def _plan(args: argparse.Namespace) -> dict[str, Any]:
     from crew.planning import (
@@ -35,11 +39,11 @@ async def _plan(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.execute and all(review["matches"] for review in output["reviews"]):
         from fastmcp import Client
+        from fastmcp.client.transports import StreamableHttpTransport
         from fastmcp_tasks import call_tool_task
 
-        from crew.server import create_server
-
-        async with Client(create_server(registry)) as client:
+        transport = StreamableHttpTransport(args.mcp_url)
+        async with Client(transport, mode="2026-07-28") as client:
             tasks = await asyncio.gather(
                 *(
                     call_tool_task(client, "execute", {"tree": item["tree"]})
@@ -58,7 +62,10 @@ async def _plan(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="crew")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("serve", help="Serve the search and execute MCP tools over stdio")
+    serve = commands.add_parser("serve", help="Serve the tools over Streamable HTTP")
+    serve.add_argument("--host", default=DEFAULT_HOST)
+    serve.add_argument("--port", default=DEFAULT_PORT, type=int)
+    serve.add_argument("--path", default=DEFAULT_PATH)
     plan = commands.add_parser("plan", help="Generate and review trees with Docker Model Runner")
     plan.add_argument("file", help="Plan file, or - to read from standard input")
     plan.add_argument("--model", help="Override the Docker Model Runner model ID")
@@ -67,11 +74,24 @@ def main() -> int:
         "--concurrency", type=int, default=4, help="Maximum concurrent planning agents"
     )
     plan.add_argument("--execute", action="store_true", help="Run the reviewed trees as MCP tasks")
+    plan.add_argument(
+        "--mcp-url",
+        default=f"http://{DEFAULT_HOST}:{DEFAULT_PORT}{DEFAULT_PATH}",
+        help="Streamable HTTP MCP endpoint for --execute",
+    )
     args = parser.parse_args()
     if args.command == "serve":
         from crew.server import create_server
 
-        create_server().run(transport="stdio")
+        create_server().run(
+            transport="streamable-http",
+            host=args.host,
+            port=args.port,
+            path=args.path,
+            stateless_http=True,
+            json_response=False,
+            host_origin_protection="auto",
+        )
         return 0
 
     if args.concurrency < 1:

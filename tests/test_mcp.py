@@ -1,12 +1,12 @@
 import asyncio
-import sys
 
 import pytest
 from fastmcp import Client
-from fastmcp.client.transports import StdioTransport
+from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
 from fastmcp_tasks import call_tool_task
 from mcp.shared.exceptions import MCPError
+from mcp_types import LATEST_PROTOCOL_VERSION
 from pydantic import BaseModel
 
 from crew.registry import ActionRegistry
@@ -131,20 +131,30 @@ async def test_mcp_execute_cancels_running_leaf():
 
 
 @pytest.mark.anyio
-async def test_crew_module_serves_mcp_over_stdio():
-    transport = StdioTransport(command=sys.executable, args=["-m", "crew", "serve"])
+async def test_crew_module_serves_streamable_http_mcp(http_mcp_url):
+    transport = StreamableHttpTransport(http_mcp_url)
     tree = {
         "type": "parallel",
         "children": [
             {"type": "action", "name": "add", "args": {"left": 19, "right": 23}},
-            {"type": "action", "name": "echo", "args": {"text": "via stdio"}},
+            {"type": "action", "name": "echo", "args": {"text": "via HTTP"}},
         ],
     }
 
-    async with Client(transport, timeout=10) as client:
-        assert {tool.name for tool in await client.list_tools()} == {"search", "execute"}
+    async with Client(transport, mode=LATEST_PROTOCOL_VERSION, timeout=10) as client:
+        async with client.listen(tools_list_changed=True) as subscription:
+            assert subscription.honored.tools_list_changed is True
+            tools = await client.list_tools()
+            assert {tool.name for tool in tools} == {"search", "execute"}
+
+        search = await client.call_tool("search", {"query": "add integers", "limit": 1})
+        assert search.structured_content["result"][0]["name"] == "add"
+
         task = await call_tool_task(client, "execute", {"tree": tree})
-        assert (await task.wait(timeout=10)).status == "completed"
+        assert task.task_id and task.create_result.status == "working"
+        final_status = await task.wait(timeout=10)
+        assert final_status.task_id == task.task_id
+        assert final_status.status == "completed"
         result = (await task.result()).structured_content
         assert result["status"] == "success"
-        assert [child["output"] for child in result["children"]] == [42, "via stdio"]
+        assert [child["output"] for child in result["children"]] == [42, "via HTTP"]

@@ -9,9 +9,9 @@ import pytest
 
 
 @pytest.mark.skipif(os.getenv("CREW_TEST_DMR") != "1", reason="requires local Docker Model Runner")
-def test_plan_review_and_execute_with_local_model():
+def test_plan_review_and_execute_with_local_model(http_mcp_url):
     process = subprocess.run(
-        [sys.executable, "-m", "crew", "plan", "-", "--execute"],
+        [sys.executable, "-m", "crew", "plan", "-", "--execute", "--mcp-url", http_mcp_url],
         input=(
             "Create two independent behavior trees. The first uses echo to return "
             'the exact string "hello from crew". The second uses add to compute '
