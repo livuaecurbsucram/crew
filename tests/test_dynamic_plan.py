@@ -1,287 +1,376 @@
-"""Exercise dynamic providers and the embedded vector catalog over HTTP."""
+"""Replay typed chat requests against real planning and WebSocket action execution."""
 
 import asyncio
 import json
 import os
-import random
+from collections import Counter, defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
-from itertools import product
+from datetime import date
 
-import httpx
 import pytest
+from action_catalog import make_catalog
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp_tasks import call_tool_task
 from mcp_types import LATEST_PROTOCOL_VERSION
 
-DOMAINS = {
-    "supplier": "supplier contact lists, vendor email addresses, and onboarding mailboxes",
-    "purchases": "purchase order records, checkout carts, and retail order lines",
-    "stock": "warehouse inventory, stock levels, and shelf counts",
-    "receivables": "past-due invoices, outstanding receivables, and accounts aging balances",
-    "reviews": "written customer feedback, product reviews, and customer ratings",
-    "shipping": "dispatch manifests, outbound shipments, and package tracking records",
-    "training": "employee training registrations and course enrollment records",
-    "support": "help desk requests, service desk cases, and issue tickets",
-}
-OPERATIONS = {
-    "normalize": "Canonicalize textual records by trimming whitespace and normalizing case",
-    "deduplicate": "Remove duplicate values while keeping the first occurrence in input order",
-    "aggregate": "Sum numeric amounts and aggregate a balance separately for each category or bucket",
-    "count": "Return the number of items present and count the records in a list",
-    "summarize": "Summarize key observations into a brief digest or descriptive overview",
-    "sort": "Sort records in ascending deterministic order for easier comparison",
-    "validate": "Check data quality and flag blank or missing entries",
-    "redact": "Mask private characters so original values remain confidential",
-}
-ITEM_SCHEMAS = {
-    "normalize": {"type": "string"},
-    "summarize": {"type": "string"},
-    "redact": {"type": "string"},
-    "aggregate": {
+from crew.provider import Invocation, ProviderClient
+
+
+def record_schema(**fields):
+    return {
         "type": "object",
-        "properties": {"bucket": {"type": "string"}, "amount": {"type": "number"}},
-        "required": ["bucket", "amount"],
-    },
-}
-TARGET_QUERIES = {
-    ("supplier", "normalize"): "standardize letter casing and whitespace in vendor email contacts",
-    (
-        "supplier",
-        "deduplicate",
-    ): "discard repeated supplier mailbox addresses, keeping the first copy",
-    ("receivables", "aggregate"): "total unpaid invoice amounts for each receivables aging group",
-    ("reviews", "count"): "how many customer review entries are in the product feedback list",
-}
-INPUTS = {
-    "supplier_contacts": [" SAM@VENDOR.EXAMPLE ", "lee@vendor.example", "Sam@Vendor.Example"],
-    "open_invoices": [
-        {"bucket": "30 days", "amount": 120},
-        {"bucket": "60 days", "amount": 40},
-        {"bucket": "30 days", "amount": 15},
-    ],
-    "review_entries": ["Well made", "Arrived promptly", "Clear instructions"],
-}
-COMPLEX_PLAN = """Prepare three independent results for an operations report.
-For supplier outreach, take the supplier_contacts input as array argument items
-and trim whitespace and lowercase every vendor contact email address. Save that
-output as cleaned_contacts. Use cleaned_contacts as items in the next action
-to remove duplicated supplier mailbox addresses and keep their first-appearance
-order. Save that result as unique_contacts.
-For finance, take the open_invoices input as items and sum unpaid invoice
-balance amounts separately per aging bucket. Save the result as aging_totals.
-For merchandising, take the review_entries input as items and count the number
-of product reviews in that customer feedback list. Save the result as review_count.
-The supplier operations depend on each other and belong in one sequence. Each
-of the finance and merchandising results is a separate independent tree. Keep
-all input and output names exactly as written."""
+        "properties": fields,
+        "required": list(fields),
+        "additionalProperties": False,
+    }
 
 
-@dataclass
-class GeneratedCatalog:
-    registrations: list[dict]
-    names: dict[tuple[str, str], str]
+def list_schema(items):
+    return {"type": "array", "items": items}
 
 
-def random_actions() -> GeneratedCatalog:
-    rng = random.Random(126_079)
-    tasks = list(product(DOMAINS, OPERATIONS))
-    rng.shuffle(tasks)
-    registrations = []
-    names = {}
-    for domain, operation in tasks:
-        name = f"example_{rng.getrandbits(48):012x}"
-        names[domain, operation] = name
-        subject = DOMAINS[domain]
-        operation_description = OPERATIONS[operation]
-        description = rng.choice(
-            [
-                f"{operation_description} for {subject}.",
-                f"Use on {subject}. {operation_description}.",
-                f"Process {subject} with this operation. {operation_description}.",
-            ]
-        )
-        registrations.append(
-            {
-                "name": name,
-                "description": description,
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "items": {"type": "array", "items": ITEM_SCHEMAS.get(operation, {})}
-                    },
-                    "required": ["items"],
-                    "additionalProperties": False,
-                },
-            }
-        )
-    assert len(registrations) == len(set(names.values())) == 64
-    assert len({action["description"] for action in registrations}) == 64
-    return GeneratedCatalog(registrations, names)
-
-
-async def register_actions(client: httpx.AsyncClient, catalog: GeneratedCatalog) -> dict:
-    response = await client.post("/api/v1/providers", json={"actions": catalog.registrations})
-    assert response.status_code == 201, response.text
-    provider = response.json()
-    assert set(provider["actions"]) == set(catalog.names.values())
-    return provider
-
-
-@pytest.mark.anyio
-@pytest.mark.skipif(os.getenv("CREW_TEST_DMR") != "1", reason="requires local Docker Model Runner")
-async def test_surreal_vectors_find_generated_external_actions_for_complex_plan(http_mcp_url):
-    catalog = random_actions()
-    async with httpx.AsyncClient(base_url=http_mcp_url.removesuffix("/mcp"), timeout=240) as api:
-        await register_actions(api, catalog)
-
-    async with Client(
-        StreamableHttpTransport(http_mcp_url), mode=LATEST_PROTOCOL_VERSION, timeout=30
-    ) as client:
-        for target, query in TARGET_QUERIES.items():
-            result = await client.call_tool("search", {"query": query, "limit": 6})
-            matches = result.structured_content["result"]
-            names = [match["name"] for match in matches]
-            assert catalog.names[target] in names, (target, names)
-            match = next(match for match in matches if match["name"] == catalog.names[target])
-            assert match["description"] == next(
-                entry["description"]
-                for entry in catalog.registrations
-                if entry["name"] == match["name"]
-            )
-            assert isinstance(match["score"], float)
-
-
-def process_items(operation, items):
-    def as_key(item):
-        return json.dumps(item, sort_keys=True, separators=(",", ":"))
-
-    match operation:
-        case "normalize":
-            return [item.strip().lower() for item in items]
-        case "deduplicate":
-            first = {}
-            for item in items:
-                first.setdefault(as_key(item), item)
-            return list(first.values())
-        case "aggregate":
-            totals = {}
-            for row in items:
-                bucket = row["bucket"]
-                totals[bucket] = totals.get(bucket, 0) + row["amount"]
-            return totals
-        case "count":
-            return len(items)
-        case "sort":
-            return sorted(items, key=as_key)
-        case "summarize":
-            examples = ", ".join(items[:3])
-            return (
-                f"{len(items)} records. Sample entries are {examples}." if items else "0 records."
-            )
-        case "validate":
-            missing = [
-                index
-                for index, item in enumerate(items)
-                if item is None or (isinstance(item, str) and not item.strip())
-            ]
-            return {"valid": not missing, "missing_indices": missing}
-        case "redact":
-            return ["*" * len(item) for item in items]
-        case _:
-            pytest.fail(f"Unexpected operation {operation!r}")
-
-
-@pytest.mark.parametrize(
-    ("operation", "items", "expected"),
-    [
-        ("normalize", [" A ", "b"], ["a", "b"]),
-        ("deduplicate", [{"b": 1, "a": 2}, {"a": 2, "b": 1}, 3], [{"b": 1, "a": 2}, 3]),
-        ("aggregate", [{"bucket": "a", "amount": 5}, {"bucket": "a", "amount": 8}], {"a": 13}),
-        ("count", ["a", "b"], 2),
-        ("sort", ["b", "a"], ["a", "b"]),
-        ("summarize", ["a", "b"], "2 records. Sample entries are a, b."),
-        ("validate", [0, None, "   "], {"valid": False, "missing_indices": [1, 2]}),
-        ("redact", ["ab", "c"], ["**", "*"]),
-    ],
+STRING = {"type": "string"}
+NUMBER = {"type": "number"}
+INTEGER = {"type": "integer", "minimum": 0}
+TEXT_LIST = list_schema(STRING)
+NUMBER_MAP = {"type": "object", "additionalProperties": NUMBER}
+STOCK_ROWS = list_schema(record_schema(sku=STRING, bin=STRING, quantity=INTEGER))
+ENROLLMENTS = list_schema(
+    record_schema(learner_id=STRING, due_date=STRING, completed={"type": "boolean"})
 )
-def test_generated_catalog_handlers_cover_all_operations(operation, items, expected):
-    assert process_items(operation, items) == expected
+INVOICES = list_schema(record_schema(bucket=STRING, amount=NUMBER))
+DELIVERIES = list_schema(record_schema(carrier=STRING, delay_minutes=NUMBER))
+
+ACTION_SCHEMAS = {
+    "supplier_email_normalize": (record_schema(items=TEXT_LIST), TEXT_LIST),
+    "supplier_email_deduplicate": (record_schema(items=TEXT_LIST), TEXT_LIST),
+    "receivable_aging_totals": (record_schema(items=INVOICES), NUMBER_MAP),
+    "review_count": (record_schema(items=TEXT_LIST), INTEGER),
+    "inventory_consolidate": (record_schema(rows=STOCK_ROWS), STOCK_ROWS),
+    "inventory_reorder_flags": (
+        record_schema(rows=STOCK_ROWS, floors={"type": "object", "additionalProperties": INTEGER}),
+        TEXT_LIST,
+    ),
+    "shipment_carrier_delay": (record_schema(deliveries=DELIVERIES), NUMBER_MAP),
+    "training_overdue_ids": (record_schema(enrollments=ENROLLMENTS, as_of=STRING), TEXT_LIST),
+}
 
 
-async def provide_results(api, provider, operations, expected_names):
-    headers = {"Authorization": f"Bearer {provider['token']}"}
-    path = f"/api/v1/providers/{provider['provider_id']}"
-    processed = []
-    while len(processed) < len(expected_names):
-        reply = await api.post(f"{path}/claim", headers=headers)
-        assert reply.status_code == 200, reply.text
-        invocation = reply.json()["invocation"]
-        if invocation is None:
-            await asyncio.sleep(0.05)
-            continue
-        name = invocation["action"]
-        assert name in operations and name not in processed
-        value = process_items(operations[name], invocation["input"]["items"])
-        acknowledgment = await api.post(
-            f"{path}/invocations/{invocation['id']}/result",
-            json={"output": value},
-            headers=headers,
-        )
-        assert acknowledgment.status_code == 204, acknowledgment.text
-        processed.append(name)
-    assert set(processed) == expected_names
+def normalize_emails(items):
+    return [item.strip().lower() for item in items]
 
 
-@pytest.mark.anyio
-@pytest.mark.skipif(os.getenv("CREW_TEST_DMR") != "1", reason="requires local Docker Model Runner")
-async def test_live_formulate_and_execute_complex_plan_through_external_provider(http_mcp_url):
-    catalog = random_actions()
-    operations = {name: operation for (_, operation), name in catalog.names.items()}
-    expected_names = {catalog.names[target] for target in TARGET_QUERIES}
-    async with (
-        httpx.AsyncClient(base_url=http_mcp_url.removesuffix("/mcp"), timeout=240) as api,
-        Client(
-            StreamableHttpTransport(http_mcp_url), mode=LATEST_PROTOCOL_VERSION, timeout=300
-        ) as mcp,
-    ):
-        provider = await register_actions(api, catalog)
-        result = await mcp.call_tool("formulate", {"plan": COMPLEX_PLAN, "inputs": INPUTS})
-        plan = result.structured_content
-        assert plan["status"] == "ready", plan
-        assert plan["inputs"] == INPUTS
-        assert len(plan["trees"]) == len(plan["reviews"]) == 3
-        assert all(review["matches"] for review in plan["reviews"])
-        matches = {
-            action["name"]
-            for assignment in plan["matches"]
-            for intent in assignment["intents"]
-            for action in intent["actions"]
-        }
-        assert expected_names <= matches
-        idle = await api.post(
-            f"/api/v1/providers/{provider['provider_id']}/claim",
-            headers={"Authorization": f"Bearer {provider['token']}"},
-        )
-        assert idle.status_code == 200 and idle.json() == {"invocation": None}
+def deduplicate_emails(items):
+    return list(dict.fromkeys(items))
 
-        tasks = [
-            await call_tool_task(mcp, "execute", {"tree": entry["tree"], "inputs": plan["inputs"]})
-            for entry in plan["trees"]
-        ]
-        assert len({task.task_id for task in tasks}) == 3
-        async with asyncio.timeout(30), asyncio.TaskGroup() as workers:
-            workers.create_task(provide_results(api, provider, operations, expected_names))
-            results = [workers.create_task(task.result()) for task in tasks]
 
-    outputs = {}
-    for task in results:
-        result = task.result().structured_content
-        assert result["status"] == "success", result
-        outputs.update(result["outputs"])
-    assert outputs == {
+def total_by_age(items):
+    totals = defaultdict(int)
+    for invoice in items:
+        totals[invoice["bucket"]] += invoice["amount"]
+    return dict(totals)
+
+
+def count_reviews(items):
+    return len(items)
+
+
+def consolidate_stock(rows):
+    balances = defaultdict(int)
+    for row in rows:
+        balances[row["sku"], row["bin"]] += row["quantity"]
+    return [
+        {"sku": sku, "bin": bin_name, "quantity": quantity}
+        for (sku, bin_name), quantity in balances.items()
+    ]
+
+
+def reorder_flags(rows, floors):
+    quantities = defaultdict(int)
+    for row in rows:
+        quantities[row["sku"]] += row["quantity"]
+    return [sku for sku, floor in floors.items() if quantities[sku] < floor]
+
+
+def mean_carrier_delay(deliveries):
+    delays = defaultdict(list)
+    for delivery in deliveries:
+        delays[delivery["carrier"]].append(delivery["delay_minutes"])
+    return {carrier: sum(values) / len(values) for carrier, values in delays.items()}
+
+
+def overdue_enrollments(enrollments, as_of):
+    deadline = date.fromisoformat(as_of)
+    return [
+        enrollment["learner_id"]
+        for enrollment in enrollments
+        if not enrollment["completed"] and date.fromisoformat(enrollment["due_date"]) < deadline
+    ]
+
+
+HANDLERS = {
+    "supplier_email_normalize": normalize_emails,
+    "supplier_email_deduplicate": deduplicate_emails,
+    "receivable_aging_totals": total_by_age,
+    "review_count": count_reviews,
+    "inventory_consolidate": consolidate_stock,
+    "inventory_reorder_flags": reorder_flags,
+    "shipment_carrier_delay": mean_carrier_delay,
+    "training_overdue_ids": overdue_enrollments,
+}
+
+
+@dataclass(frozen=True)
+class ChatCase:
+    message: str
+    inputs: dict
+    assignments: tuple[tuple[str, ...], ...]
+    expected_outputs: dict
+    expected_inputs: dict
+
+
+SUPPLIER_REPORT = ChatCase(
+    message="""I'm pulling together Monday's supplier, finance, and merchandising update.
+Could you clean the vendor email list in supplier_contacts? Strip the surrounding
+whitespace and make every address lowercase. Keep that list as cleaned_contacts,
+then use the cleaned list to remove duplicate mailbox addresses, keeping each
+address where it first appeared. Call that unique_contacts.
+
+Separately, Finance needs the total unpaid amount in each aging bucket from
+open_invoices, labeled aging_totals. Merchandising wants a simple count of the
+written product reviews in review_entries, labeled review_count. The supplier,
+finance, and merchandising results can be prepared independently. Please bring
+all four named results back together in the update.""",
+    inputs={
+        "supplier_contacts": [" SAM@VENDOR.EXAMPLE ", "lee@vendor.example", "Sam@Vendor.Example"],
+        "open_invoices": [
+            {"bucket": "30 days", "amount": 120},
+            {"bucket": "60 days", "amount": 40},
+            {"bucket": "30 days", "amount": 15},
+        ],
+        "review_entries": ["Well made", "Arrived promptly", "Clear instructions"],
+    },
+    assignments=(
+        ("supplier_email_normalize", "supplier_email_deduplicate"),
+        ("receivable_aging_totals",),
+        ("review_count",),
+    ),
+    expected_outputs={
         "cleaned_contacts": ["sam@vendor.example", "lee@vendor.example", "sam@vendor.example"],
         "unique_contacts": ["sam@vendor.example", "lee@vendor.example"],
         "aging_totals": {"30 days": 135, "60 days": 40},
         "review_count": 3,
+    },
+    expected_inputs={
+        "supplier_email_normalize": {
+            "items": [" SAM@VENDOR.EXAMPLE ", "lee@vendor.example", "Sam@Vendor.Example"]
+        },
+        "supplier_email_deduplicate": {
+            "items": ["sam@vendor.example", "lee@vendor.example", "sam@vendor.example"]
+        },
+        "receivable_aging_totals": {
+            "items": [
+                {"bucket": "30 days", "amount": 120},
+                {"bucket": "60 days", "amount": 40},
+                {"bucket": "30 days", "amount": 15},
+            ]
+        },
+        "review_count": {"items": ["Well made", "Arrived promptly", "Clear instructions"]},
+    },
+)
+
+WAREHOUSE_ROWS = [
+    {"sku": "A19", "bin": "N1", "quantity": 2},
+    {"sku": "B07", "bin": "S2", "quantity": 8},
+    {"sku": "A19", "bin": "N1", "quantity": 1},
+    {"sku": "A19", "bin": "S2", "quantity": 4},
+    {"sku": "C50", "bin": "S2", "quantity": 3},
+]
+CONSOLIDATED_ROWS = [
+    {"sku": "A19", "bin": "N1", "quantity": 3},
+    {"sku": "B07", "bin": "S2", "quantity": 8},
+    {"sku": "A19", "bin": "S2", "quantity": 4},
+    {"sku": "C50", "bin": "S2", "quantity": 3},
+]
+FLOORS = {"A19": 8, "B07": 8, "C50": 4}
+DELIVERY_EVENTS = [
+    {"carrier": "North Freight", "delay_minutes": 26},
+    {"carrier": "West Parcel", "delay_minutes": 6},
+    {"carrier": "North Freight", "delay_minutes": 14},
+    {"carrier": "West Parcel", "delay_minutes": -2},
+]
+ENROLLMENT_ROWS = [
+    {"learner_id": "T-120", "due_date": "2026-12-09", "completed": False},
+    {"learner_id": "T-021", "due_date": "2026-12-05", "completed": True},
+    {"learner_id": "T-808", "due_date": "2026-12-10", "completed": False},
+    {"learner_id": "T-446", "due_date": "2026-12-06", "completed": False},
+    {"learner_id": "T-407", "due_date": "2026-12-15", "completed": False},
+]
+WAREHOUSE_BRIEF = ChatCase(
+    message="""Can you get the distribution center's handoff ready for our morning call?
+The cycle count in warehouse_rows has multiple quantity entries for some SKU and
+bin combinations. Roll those entries up into one total quantity per SKU and bin
+and call the reconciled list stock_by_bin. Then use that reconciled list to work
+out which SKUs are below the reorder floor in reorder_floors. Compare each SKU's
+total across all of its bins with that SKU's floor, and give me just the SKU IDs
+that are strictly below it, labeled reorder_skus.
+
+While that's underway, I need the average delivery delay in minutes for each
+carrier in delivery_events. Use the signed minute values as given and label
+this average_delay_by_carrier. For the training handoff, find the learner IDs in
+training_rows whose training enrollment was incomplete and whose due date was
+before Dec 10, 2026. Keep the order from training_rows and call the list
+overdue_learner_ids. The inventory, carrier and training parts are independent.
+Please return the three parts together.""",
+    inputs={
+        "warehouse_rows": WAREHOUSE_ROWS,
+        "reorder_floors": FLOORS,
+        "delivery_events": DELIVERY_EVENTS,
+        "training_rows": ENROLLMENT_ROWS,
+    },
+    assignments=(
+        ("inventory_consolidate", "inventory_reorder_flags"),
+        ("shipment_carrier_delay",),
+        ("training_overdue_ids",),
+    ),
+    expected_outputs={
+        "stock_by_bin": CONSOLIDATED_ROWS,
+        "reorder_skus": ["A19", "C50"],
+        "average_delay_by_carrier": {"North Freight": 20.0, "West Parcel": 2.0},
+        "overdue_learner_ids": ["T-120", "T-446"],
+    },
+    expected_inputs={
+        "inventory_consolidate": {"rows": WAREHOUSE_ROWS},
+        "inventory_reorder_flags": {"rows": CONSOLIDATED_ROWS, "floors": FLOORS},
+        "shipment_carrier_delay": {"deliveries": DELIVERY_EVENTS},
+        "training_overdue_ids": {"enrollments": ENROLLMENT_ROWS, "as_of": "2026-12-10"},
+    },
+)
+
+
+@pytest.mark.parametrize(
+    "scenario", (SUPPLIER_REPORT, WAREHOUSE_BRIEF), ids=("suppliers", "warehouse")
+)
+def test_chat_scenario_handlers_produce_expected_operations(scenario):
+    output_names = tuple(scenario.expected_outputs)
+    assert set(HANDLERS) == set(ACTION_SCHEMAS)
+    for operation, output in zip(scenario.expected_inputs, output_names, strict=True):
+        assert (
+            HANDLERS[operation](**scenario.expected_inputs[operation])
+            == scenario.expected_outputs[output]
+        )
+
+
+def leaves(tree):
+    if "children" in tree:
+        return tuple(name for child in tree["children"] for name in leaves(child))
+    if "child" in tree:
+        return leaves(tree["child"])
+    return (tree["name"],)
+
+
+def format_reply(outputs):
+    rows = (
+        f"| {name.replace('_', ' ').capitalize()} | {json.dumps(value, ensure_ascii=False)} |"
+        for name, value in outputs.items()
+    )
+    return "\n".join(
+        ("Your operations update is ready.", "", "| Result | Value |", "| --- | --- |", *rows)
+    )
+
+
+async def run_chat_turn(mcp, scenario, catalog, received):
+    form = await mcp.call_tool("formulate", {"plan": scenario.message, "inputs": scenario.inputs})
+    proposal = form.structured_content
+    assert proposal["status"] == "ready", proposal
+    assert proposal["inputs"] == scenario.inputs
+    assert len(proposal["trees"]) == len(proposal["reviews"]) == len(scenario.assignments)
+    assert all(review["matches"] for review in proposal["reviews"])
+    assert received == [], "Formulation must return the proposal before dispatching any action"
+
+    expected_branches = {
+        tuple(catalog.names[key] for key in operations) for operations in scenario.assignments
     }
+    observed_branches = set()
+    for candidate, match in zip(proposal["trees"], proposal["matches"], strict=True):
+        tree = candidate["tree"]
+        branch = leaves(tree)
+        if len(branch) > 1:
+            assert tree["type"] == "sequence", tree
+        observed_branches.add(branch)
+        assert candidate["objective"] == match["objective"]
+        retrieved = {action["name"] for intent in match["intents"] for action in intent["actions"]}
+        assert set(branch) <= retrieved
+    assert observed_branches == expected_branches
+
+    async with asyncio.timeout(45):
+        tasks = await asyncio.gather(
+            *(
+                call_tool_task(
+                    mcp, "execute", {"tree": candidate["tree"], "inputs": proposal["inputs"]}
+                )
+                for candidate in proposal["trees"]
+            )
+        )
+        assert len({task.task_id for task in tasks}) == len(scenario.assignments)
+        results = await asyncio.gather(*(task.result() for task in tasks))
+
+    outputs = {}
+    for tool_response in results:
+        result = tool_response.structured_content
+        assert result["status"] == "success", result
+        assert not (outputs.keys() & result["outputs"].keys())
+        outputs.update(result["outputs"])
+
+    assert outputs == scenario.expected_outputs
+    expected_invocations = {
+        catalog.names[key]: arguments for key, arguments in scenario.expected_inputs.items()
+    }
+    assert Counter(job.action for job in received) == Counter(expected_invocations.keys())
+    assert {job.action: job.input for job in received} == expected_invocations
+    ordered_actions = [job.action for job in received]
+    for chain in expected_branches:
+        indices = [ordered_actions.index(name) for name in chain]
+        assert indices == sorted(indices)
+    return format_reply(outputs)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.getenv("CREW_TEST_DMR") != "1", reason="requires local Docker Model Runner")
+async def test_live_chat_plans_return_combined_results_via_websocket_provider(http_mcp_url):
+    catalog = make_catalog(
+        overrides={
+            key: {"input_schema": schema[0], "output_schema": schema[1]}
+            for key, schema in ACTION_SCHEMAS.items()
+        }
+    )
+    handlers = {catalog.names[key]: handler for key, handler in HANDLERS.items()}
+    received = []
+
+    async def invoke(job: Invocation):
+        received.append(job)
+        return handlers[job.action](**job.input)
+
+    async with (
+        ProviderClient(http_mcp_url.removesuffix("/mcp"), catalog.registrations) as provider,
+        Client(
+            StreamableHttpTransport(http_mcp_url), mode=LATEST_PROTOCOL_VERSION, timeout=300
+        ) as mcp,
+    ):
+        assert len(provider.registration["actions"]) == 256
+        assert set(provider.registration["actions"]) == set(catalog.names.values())
+        serve_task = asyncio.create_task(provider.serve(invoke))
+        try:
+            for scenario in (SUPPLIER_REPORT, WAREHOUSE_BRIEF):
+                reply = await run_chat_turn(mcp, scenario, catalog, received)
+                assert reply.startswith("Your operations update is ready.")
+                for output_name, value in scenario.expected_outputs.items():
+                    label = output_name.replace("_", " ").capitalize()
+                    assert f"| {label} | {json.dumps(value, ensure_ascii=False)} |" in reply
+                received.clear()
+        finally:
+            serve_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await serve_task

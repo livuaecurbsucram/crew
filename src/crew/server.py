@@ -1,6 +1,7 @@
 """Serve action discovery, chat formulation, and execution over MCP."""
 
 import os
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated, Any
@@ -13,19 +14,33 @@ from fastmcp_tasks import TasksExtension
 from mcp_types import CallToolRequestParams
 from openai import APIError
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket
 
 from crew.builtins import default_registry
 from crew.embeddings import DMREmbedder, Embedder
 from crew.execution_graph import ExecutionOutcome, build_execution_graph, execute_tree
-from crew.external import register_external_routes
+from crew.external import make_provider_socket, register_external_routes
 from crew.formulation import FormulationResult
 from crew.formulation import formulate as formulate_plan
 from crew.planning import DMR_BASE_URL, DMR_MODEL, make_dmr_model, make_dmr_reviewer
 from crew.planning.contracts import ChatModel, TreeReviewer
+from crew.provider import PROVIDER_PATH
 from crew.registry import ActionRegistry
 from crew.runtime import CrewRuntime
 from crew.storage import Storage
 from crew.tree import validate_tree
+
+
+class CrewServer(FastMCP):
+    def __init__(self, *args, provider_socket: Callable[[WebSocket], Awaitable[None]], **kwargs):
+        super().__init__(*args, **kwargs)
+        self.provider_socket = provider_socket
+
+    def http_app(self, *args, **kwargs):
+        app = super().http_app(*args, **kwargs)
+        app.router.routes.append(WebSocketRoute(PROVIDER_PATH, self.provider_socket))
+        return app
 
 
 class ExecutionRequest(BaseModel):
@@ -74,7 +89,12 @@ def create_server(
         async with storage:
             yield {}
 
-    server = FastMCP("crew", version=version("crew"), lifespan=lifespan)
+    server = CrewServer(
+        "crew",
+        version=version("crew"),
+        lifespan=lifespan,
+        provider_socket=make_provider_socket(runtime, registration_token=registration_token),
+    )
     server.add_middleware(ExecutionValidation(runtime))
     server.add_extension(TasksExtension(url="memory://"))
     register_external_routes(server, runtime, registration_token=registration_token)

@@ -1,10 +1,10 @@
 """Register and run two invoice actions in a separate service process."""
 
 import argparse
+import asyncio
 import os
-import time
 
-import httpx
+from crew.provider import Invocation, ProviderClient
 
 
 def invoice_total(quantity: int, unit_cents: int) -> int:
@@ -52,37 +52,18 @@ ACTIONS = [
 HANDLERS = {"invoice_total": invoice_total, "render_invoice": render_invoice}
 
 
-def run(base_url: str) -> None:
-    headers = {}
-    if token := os.getenv("CREW_REGISTRATION_TOKEN"):
-        headers["Authorization"] = f"Bearer {token}"
-    with httpx.Client(base_url=base_url, timeout=180) as client:
-        payload = {"actions": ACTIONS}
-        if provider_token := os.getenv("CREW_INVOICE_PROVIDER_TOKEN"):
-            payload["provider_token"] = provider_token
-        registered = client.post("/api/v1/providers", headers=headers, json=payload)
-        registered.raise_for_status()
-        registration = registered.json()
-        headers["Authorization"] = f"Bearer {registration['token']}"
-        provider = f"/api/v1/providers/{registration['provider_id']}"
-        print("Registered invoice_total and render_invoice", flush=True)
+async def run(base_url: str) -> None:
+    async def handle(job: Invocation) -> str | int:
+        return HANDLERS[job.action](**job.input)
 
-        while True:
-            claim = client.post(f"{provider}/claim", headers=headers)
-            claim.raise_for_status()
-            invocation = claim.json()["invocation"]
-            if invocation is None:
-                time.sleep(0.15)
-                continue
-            try:
-                result = {"output": HANDLERS[invocation["action"]](**invocation["input"])}
-            except (KeyError, TypeError, ValueError) as exc:
-                result = {"error": str(exc)}
-            response = client.post(
-                f"{provider}/invocations/{invocation['id']}/result", headers=headers, json=result
-            )
-            if response.status_code != 409:  # A cancelled invocation no longer accepts a result.
-                response.raise_for_status()
+    async with ProviderClient(
+        base_url,
+        ACTIONS,
+        provider_token=os.getenv("CREW_INVOICE_PROVIDER_TOKEN"),
+        registration_token=os.getenv("CREW_REGISTRATION_TOKEN"),
+    ) as provider:
+        print("Registered invoice_total and render_invoice", flush=True)
+        await provider.serve(handle)
 
 
 def main() -> None:
@@ -90,7 +71,7 @@ def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="Crew server origin")
     args = parser.parse_args()
     try:
-        run(args.url)
+        asyncio.run(run(args.url))
     except KeyboardInterrupt:
         pass
 

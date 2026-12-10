@@ -11,6 +11,7 @@ DEFAULT_EMBEDDING_MODEL = "huggingface.co/mlx-community/Qwen3-Embedding-8B-4bit-
 DEFAULT_EMBEDDING_URL = "http://127.0.0.1:12434/engines/v1"
 DEFAULT_EMBEDDING_DIMENSION = 4096
 
+_EMBEDDING_BATCH_SIZE = 64
 _QUERY_INSTRUCTION = "Retrieve descriptions of actions that carry out this objective."
 
 
@@ -59,26 +60,37 @@ class DMREmbedder:
         inputs = list(texts)
         if not inputs:
             return []
+        vectors = []
         async with AsyncOpenAI(
             api_key="docker-model-runner",
             base_url=self.base_url,
             timeout=self.timeout,
             max_retries=1,
         ) as client:
-            response = await client.embeddings.create(
-                model=self.model, input=inputs, encoding_format="float"
-            )
-        items = sorted(response.data, key=lambda item: item.index)
-        if [item.index for item in items] != list(range(len(inputs))):
-            raise ValueError("Embedding response did not contain one indexed vector per input")
-        vectors = [item.embedding for item in items]
-        for vector in vectors:
-            if not isinstance(vector, list) or len(vector) != self.dimension:
-                raise ValueError(
-                    f"Embedding model {self.model!r} did not return {self.dimension} dimensions"
+            for start in range(0, len(inputs), _EMBEDDING_BATCH_SIZE):
+                batch = inputs[start : start + _EMBEDDING_BATCH_SIZE]
+                response = await client.embeddings.create(
+                    model=self.model, input=batch, encoding_format="float"
                 )
-            if any(type(value) not in (int, float) or not math.isfinite(value) for value in vector):
-                raise ValueError(f"Embedding model {self.model!r} returned non-finite values")
+                items = sorted(response.data, key=lambda item: item.index)
+                if [item.index for item in items] != list(range(len(batch))):
+                    raise ValueError(
+                        "Embedding response did not contain one indexed vector per input"
+                    )
+                for item in items:
+                    vector = item.embedding
+                    if not isinstance(vector, list) or len(vector) != self.dimension:
+                        raise ValueError(
+                            f"Embedding model {self.model!r} did not return {self.dimension} dimensions"
+                        )
+                    if any(
+                        type(value) not in (int, float) or not math.isfinite(value)
+                        for value in vector
+                    ):
+                        raise ValueError(
+                            f"Embedding model {self.model!r} returned non-finite values"
+                        )
+                    vectors.append(vector)
         return vectors
 
     async def embed_query(self, text: str) -> list[float]:

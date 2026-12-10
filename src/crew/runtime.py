@@ -1,7 +1,10 @@
 """Connect registered actions, the embedded database, and live invocations."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
@@ -12,6 +15,22 @@ from crew.registry import ActionRegistry
 from crew.storage import Storage
 
 
+class ProviderDeliveryConflict(RuntimeError):
+    """The invocation belongs to another provider connection."""
+
+
+@dataclass
+class ProviderConnection:
+    available: asyncio.Event = field(default_factory=asyncio.Event)
+    running: set[str] = field(default_factory=set)
+    cancellations: deque[str] = field(default_factory=deque)
+    closed: bool = False
+
+    def stop(self) -> None:
+        self.closed = True
+        self.available.set()
+
+
 class CrewRuntime:
     def __init__(
         self, builtins: ActionRegistry, storage: Storage, *, invocation_timeout: float = 60
@@ -20,6 +39,8 @@ class CrewRuntime:
         self.storage = storage
         self.invocation_timeout = invocation_timeout
         self._finished: dict[str, asyncio.Event] = {}
+        self._connections: dict[str, ProviderConnection] = {}
+        self._delivery_lock = asyncio.Lock()
 
     async def registry(self) -> ActionRegistry:
         registry = self.builtins.copy()
@@ -77,6 +98,8 @@ class CrewRuntime:
         terminal = False
         try:
             await self.storage.enqueue(provider, action, inputs, invocation_id=invocation_id)
+            if connection := self._connections.get(provider):
+                connection.available.set()
             async with asyncio.timeout(self.invocation_timeout):
                 await finished.wait()
             result = await self.storage.invocation(provider, invocation_id)
@@ -93,10 +116,84 @@ class CrewRuntime:
         finally:
             self._finished.pop(invocation_id, None)
             if not terminal:
-                await self.storage.cancel(provider, invocation_id)
+                await self._cancel(provider, invocation_id)
 
-    async def publish(self, provider: str, invocation_id: str, result: dict) -> bool:
+    async def _cancel(self, provider: str, invocation_id: str) -> None:
+        async with self._delivery_lock:
+            await self.storage.cancel(provider, invocation_id)
+            connection = self._connections.get(provider)
+            if connection is not None and invocation_id in connection.running:
+                connection.running.remove(invocation_id)
+                if not connection.closed:
+                    connection.cancellations.append(invocation_id)
+                    connection.available.set()
+
+    @asynccontextmanager
+    async def connect_provider(self, provider: str) -> AsyncIterator[ProviderConnection]:
+        connection = ProviderConnection()
+        async with self._delivery_lock:
+            if provider in self._connections:
+                raise ProviderDeliveryConflict("Provider already has an active WebSocket")
+            self._connections[provider] = connection
+            connection.available.set()
+
+        try:
+            yield connection
+        finally:
+            connection.stop()
+            async with self._delivery_lock:
+                del self._connections[provider]
+                for invocation_id in connection.running:
+                    await self._complete(
+                        provider, invocation_id, {"error": "External provider disconnected"}
+                    )
+
+    async def claim_http(self, provider: str) -> dict[str, Any] | None:
+        async with self._delivery_lock:
+            if provider in self._connections:
+                raise ProviderDeliveryConflict("Provider already has an active WebSocket")
+            return await self.storage.claim(provider)
+
+    async def next_provider_message(
+        self, provider: str, connection: ProviderConnection
+    ) -> dict[str, Any] | None:
+        async with self._delivery_lock:
+            if connection.closed:
+                return None
+            if connection.cancellations:
+                return {"type": "cancel", "id": connection.cancellations.popleft()}
+            invocation = await self.storage.claim(provider)
+            if invocation is None:
+                return None
+            connection.running.add(invocation["id"])
+            return {"type": "invoke", **invocation}
+
+    async def publish(
+        self,
+        provider: str,
+        invocation_id: str,
+        result: dict,
+        *,
+        connection: ProviderConnection | None = None,
+    ) -> bool:
+        async with self._delivery_lock:
+            active = self._connections.get(provider)
+            claim = active if active is not None and invocation_id in active.running else None
+            if claim is not connection:
+                raise ProviderDeliveryConflict("Invocation was not delivered on this connection")
+            finished = await self._complete(provider, invocation_id, result)
+            if finished and connection is not None:
+                connection.running.remove(invocation_id)
+            return finished
+
+    async def _complete(self, provider: str, invocation_id: str, result: dict) -> bool:
         completed = await self.storage.complete(provider, invocation_id, result)
-        if completed and (event := self._finished.get(invocation_id)) is not None:
-            event.set()
+        if (event := self._finished.get(invocation_id)) is not None:
+            if completed:
+                event.set()
+            else:
+                # A cancelled socket task can leave a committed result before notifying its waiter.
+                record = await self.storage.invocation(provider, invocation_id)
+                if record is not None and record["status"] in {"completed", "failed"}:
+                    event.set()
         return completed

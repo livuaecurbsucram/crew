@@ -104,3 +104,24 @@ def test_reads_model_runner_configuration(monkeypatch):
     assert embedder.model == "local/custom"
     assert embedder.base_url == "http://localhost:12400/engines/v1"
     assert embedder.dimension == 1024
+
+
+@pytest.mark.anyio
+async def test_large_catalog_is_embedded_in_bounded_batches(monkeypatch):
+    sizes = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        batch = json.loads(request.content)["input"]
+        sizes.append(len(batch))
+        return vectors_response(
+            [
+                (index, [float(document), 0.0])
+                for index, document in reversed(list(enumerate(batch)))
+            ]
+        )
+
+    use_mock_runner(monkeypatch, respond)
+    documents = [str(number) for number in range(256)]
+    result = await DMREmbedder(dimension=2).embed(documents)
+    assert sizes == [64] * 4
+    assert result == [[float(number), 0.0] for number in range(256)]

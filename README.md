@@ -83,8 +83,9 @@ become available after the parallel node completes.
 
 Crew stores external action definitions and invocation state in embedded
 SurrealDB using `mem://`. Docker Model Runner produces the action vectors with
-the 4-bit DWQ build of Qwen3-Embedding 8B. SurrealDB uses its HNSW index to retrieve candidates for
-each planning intent. Built-in leaves also appear in discovery.
+the 4-bit DWQ build of Qwen3-Embedding 8B. SurrealDB uses its HNSW index to
+retrieve candidates for each planning intent. Crew embeds action descriptions in batches
+of up to 64. Built-in leaves also appear in discovery.
 [SurrealDB vector indexes](https://surrealdb.com/docs/learn/data-models/vector-search/vector-indexes)
 
 Pull the embedding model, then start the server and example provider in separate
@@ -99,8 +100,10 @@ uv run crew serve
 uv run python examples/invoice_service.py --url http://127.0.0.1:8000
 ```
 
-The example registers `invoice_total` and `render_invoice`. To try a sequence,
-pass the following arguments to `execute` with a task-capable MCP client.
+The example registers `invoice_total` and `render_invoice` over a WebSocket. Crew
+pushes each invocation to that connection and the worker returns its result on
+the same socket. To try a sequence, pass these arguments to `execute` with a
+task-capable MCP client.
 
 ```json
 {
@@ -121,17 +124,29 @@ pass the following arguments to `execute` with a task-capable MCP client.
 }
 ```
 
-| Method and path | Contract |
-| --- | --- |
-| `POST /api/v1/providers` | Register a batch of `actions`. Each has a `name`, `description`, `input_schema`, and optional `output_schema`. Returns `provider_id` and a bearer `token`. |
-| `POST /api/v1/providers/{provider}/claim` | Use the provider token to claim an invocation. Returns its `id`, `action` and `input`, or `{"invocation": null}` when idle. |
-| `POST /api/v1/providers/{provider}/invocations/{id}/result` | Use the same token to submit `{"output": value}` or `{"error": "message"}`. |
+Python providers can use `crew.provider.ProviderClient` to register and run
+async handlers. Other clients can open `ws://127.0.0.1:8000/api/v1/providers/ws`
+and send JSON text frames.
+
+| Sender | Type | Fields |
+| --- | --- | --- |
+| Provider | `register` | `actions` with a name, description, input schema, and optional output schema per action. Also accepts a `provider_token`. |
+| Crew | `registered` | `provider_id`, `token`, and the registered action names. |
+| Crew | `invoke` | Invocation `id`, `action`, and `input`. |
+| Provider | `result` | Invocation `id` and either `output` or `error`. |
+| Crew | `result_ack` or `cancel` | Invocation `id`. |
+| Crew | `error` | Numeric `code`, `message`, and invocation `id` when available. |
+
+A provider can run concurrent invocations and return results in any order. Crew
+fails in-flight invocations when the connection closes. Reconnect with the same
+high-entropy `provider_token` and action catalog to recover the provider ID.
+The invoice example reads that token from `CREW_INVOICE_PROVIDER_TOKEN`.
 
 Configure `CREW_REGISTRATION_TOKEN` on the server and provider to require a
-bearer token when registering. Supply an optional high-entropy `provider_token` in
-the registration body to retry the same catalog and recover the same provider ID.
-The invoice example reads this value from `CREW_INVOICE_PROVIDER_TOKEN`. Providers
-register again after the Crew process restarts. Set `CREW_EMBEDDING_MODEL`, `CREW_EMBEDDING_URL`, and
+bearer token on the WebSocket handshake. The existing HTTP registration,
+claim, and result endpoints support polling providers. An active WebSocket owns
+delivery for its provider. Providers register again after the Crew process
+restarts. Set `CREW_EMBEDDING_MODEL`, `CREW_EMBEDDING_URL`, and
 `CREW_EMBEDDING_DIMENSION` to use another Docker Model Runner embedding model.
 
 ## Plan with Docker Model Runner
@@ -168,5 +183,9 @@ uv run --locked ruff check src tests
 CREW_TEST_DMR=1 uv run --locked pytest
 ```
 
-The live suite registers 64 seeded, randomized actions through the provider API,
-retrieves matches for a multi-step plan, and executes its selected actions over MCP.
+The live suite registers 256 test-only actions across 16 operational areas
+over WebSocket. It checks top-one, top-three, and top-six retrieval on 64
+held-out intents paired with near matches. Two chat-style plans exercise MCP
+formulation, task execution, and combined results. Use
+`CREW_TEST_DMR=1 uv run --locked pytest -s tests/test_retrieval_benchmark.py`
+to print the retrieval metrics.

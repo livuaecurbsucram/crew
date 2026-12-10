@@ -338,6 +338,7 @@ dependencies = [
     { name = "referencing" },
     { name = "starlette" },
     { name = "surrealdb", extra = ["embedded"] },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -362,6 +363,7 @@ requires-dist = [
     { name = "referencing", specifier = ">=0.37.0" },
     { name = "starlette", specifier = ">=1.10.0" },
     { name = "surrealdb", extras = ["embedded"], specifier = ">=3.0.0" },
+    { name = "websockets", specifier = ">=17.4" },
 ]
 
 [package.metadata.requires-dev]
