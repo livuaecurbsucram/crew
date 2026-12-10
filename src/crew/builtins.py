@@ -1,4 +1,4 @@
-"""The deterministic leaf handlers provided by a default Crew server."""
+"""Leaf handlers provided by a default Crew server."""
 
 import asyncio
 from typing import Annotated
@@ -6,6 +6,7 @@ from typing import Annotated
 from pydantic import BaseModel, Field, JsonValue
 
 from crew.registry import ActionRegistry
+from crew.scapy_actions import register_scapy_actions
 
 
 class EchoArgs(BaseModel):
@@ -51,4 +52,5 @@ def default_registry() -> ActionRegistry:
     registry.register(
         "equals", "Check whether two JSON values are equal.", EqualsArgs, equals, kind="condition"
     )
+    register_scapy_actions(registry)
     return registry

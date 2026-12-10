@@ -146,6 +146,68 @@ SurrealDB for the interface with the most packets, extracts its address
 counts, and sorts them in descending order. The demo selects `demo1` and
 returns counts of 3, 2, and 1. [Packet capture example](examples/packet_capture.py)
 
+## Troubleshoot a recorded network incident
+
+The default registry includes the following Scapy actions. Capture actions take
+`capture_b64`, the base64 contents of a pcap or pcapng file. Gzip is supported.
+Each input can contain up to 2 MiB before and after decompression and up to
+4,096 packets. Supply the capture as a named input to a tree or in the
+`Inputs:` line of an Open WebUI chat.
+
+| Action | Result |
+| --- | --- |
+| `scapy_read_capture` | A page of packet headers with original record numbers, timestamps, wire and captured lengths, addresses, ports and protocol details. Request extra scalar fields such as `IP.ttl` with `fields`. |
+| `scapy_packet_fields` | The dissected fields of one numbered packet, including nested records and repeated headers. Use `layer_name` and `field_name` to find, for example, DNS resource record TTLs or both destination addresses in an IP tunnel. |
+| `scapy_filter_capture` | A base64 capture containing the selected records. Pass its named output directly to another capture action. |
+| `scapy_capture_summary` | Packet and byte totals, time span, layer, endpoint and named interface counts. |
+| `scapy_flow_stats` | Bidirectional IP flows ranked by wire bytes, with ports and directional packet counts. |
+| `scapy_dns_transactions` | DNS questions, replies, resolver response codes, retries, unanswered queries and elapsed milliseconds since the first query. |
+| `scapy_tcp_handshakes` | Opening SYNs, retries, SYN-ACKs, resets and completed three-way handshakes with timing. |
+| `scapy_icmp_errors` | ICMPv4 and ICMPv6 path errors with the reporting router, advertised MTU and quoted endpoints when present. |
+| `scapy_dhcp_exchanges` | Observed DHCPv4 lease exchanges with client hardware address, offered address, lease duration and timing. |
+| `scapy_arp_claims` | IPv4 sender claims grouped by interface and VLAN, including IPs claimed by multiple MAC addresses. |
+| `scapy_echo_exchanges` | Recorded IPv4/IPv6 echo requests and replies, round-trip times and unmatched packets. |
+| `scapy_layer_fields` | Loaded Scapy dissector names and their field names, optionally filtered by name. |
+| `scapy_interfaces`, `scapy_route_table`, `scapy_route_lookup` | Device inventory, IPv4/IPv6 routing tables and the route for one literal destination IP, as seen by the Crew process. In Compose these describe the container. |
+
+Capture selectors include `host` and `port` for either outer endpoint,
+case-insensitive `layer`, recorded `interface` name, `vlan` tag ID and the
+half-open Unix nanosecond window
+`[start_ns, end_ns)`. Filters combine. The reader reports a pcapng simple
+packet's unknown timestamp as `null` and excludes it from time windows.
+DNS and TCP results describe the exchanges visible in capture order. An
+unanswered query or a lone SYN can also result from a partial capture.
+
+Use the `response_packet` from a DNS transaction as the `packet_number` in
+`scapy_packet_fields` on the same capture. For example, `layer_name="DNSRR"`
+returns address records with their owner names, TTLs and answers. Each field's
+path starts with its zero-based position in the packet's layer stack and
+includes indices for nested lists. The action uses Scapy's standard protocol
+bindings. Page through results with `offset` and `limit`. Byte fields report
+their original length and up to 128 bytes of text or hex. Text longer than
+256 characters includes its full length and a preview. The reader marks values
+nested 32 levels deep as omitted.
+
+For example, ask Crew to extract traffic for the supplied `affected_client`
+from `incident` and save it as `client_trace`. Ask it to use `client_trace`
+to check DNS replies and latency and TCP connection retries and resets.
+To generate the inputs line on the machine that holds the capture, run
+
+```sh
+python - incident.pcap 192.0.2.10 <<'PY'
+import base64
+import json
+import sys
+from pathlib import Path
+
+capture = base64.b64encode(Path(sys.argv[1]).read_bytes()).decode("ascii")
+print("Inputs:", json.dumps({"incident": capture, "affected_client": sys.argv[2]}))
+PY
+```
+
+Paste the line below the request, review the proposed tree, then enter
+**Run this crew**.
+
 ## Save and manage trees
 
 Set `server.control_token` in local configuration or supply

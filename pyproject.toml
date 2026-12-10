@@ -17,6 +17,7 @@ dependencies = [
     "openai>=3.66.0",
     "pydantic>=2.14.4",
     "referencing>=0.37.0",
+    "scapy>=2.8,<3",
     "starlette>=1.10.0",
     "surrealdb[embedded]>=3.0.0",
     "uvicorn>=0.56.0",
@@ -44,3 +45,6 @@ target-version = "py315"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "BLE"]
+
+[tool.pytest]
+pythonpath = ["."]

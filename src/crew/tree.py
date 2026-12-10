@@ -1,5 +1,6 @@
 """The behavior tree wire format and validation against registered leaves."""
 
+from collections.abc import Collection
 from copy import deepcopy
 from typing import Annotated, Literal
 
@@ -145,6 +146,7 @@ def validate_tree(
     registry: ActionRegistry,
     *,
     inputs: dict[str, JsonValue] | None = None,
+    reserved_outputs: Collection[str] = (),
 ) -> Node:
     """Validate the tree, registered leaves and references before running any handler."""
     node = parse_tree(tree)
@@ -166,6 +168,8 @@ def validate_tree(
             args, deferred = resolve_args(current, inputs, {}, known_outputs=available)
             entry.preflight_args(args, deferred)
             if isinstance(current, Action) and current.save_as is not None:
+                if current.save_as in reserved_outputs:
+                    raise ValueError(f"Output {current.save_as!r} belongs to another assignment")
                 if current.save_as in declared:
                     raise ValueError(f"Output name {current.save_as!r} is declared more than once")
                 declared.add(current.save_as)

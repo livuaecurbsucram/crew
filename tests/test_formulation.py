@@ -183,3 +183,126 @@ async def test_chat_client_receives_review_feedback_and_executable_tree_over_htt
     assert "need revision" in response["summary"]
     assert response["reviews"][0]["explanation"] == "The request requires a named output."
     assert response["trees"][0]["tree"]["args"] == {"text": {"$input": "note"}}
+
+
+@pytest.mark.anyio
+async def test_formulate_keeps_transitive_output_consumers_in_one_tree():
+    registry = default_registry()
+    intermediate = {"$output": "subtotal"}
+    total = {"$output": "total"}
+    chain = {
+        "type": "sequence",
+        "children": [
+            {
+                "type": "action",
+                "name": "add",
+                "args": {"left": 1, "right": 2},
+                "save_as": "subtotal",
+            },
+            {
+                "type": "action",
+                "name": "add",
+                "args": {"left": intermediate, "right": 1},
+                "save_as": "total",
+            },
+            {"type": "condition", "name": "equals", "args": {"left": total, "right": 4}},
+        ],
+    }
+    separate = {"type": "action", "name": "echo", "args": {"text": "hello"}}
+
+    async def model(messages):
+        request = json.loads(messages[-1].content)
+        if "plan" in request:
+            return message(
+                {
+                    "assignments": [
+                        {
+                            "objective": "Calculate subtotal",
+                            "intents": ["first addition"],
+                            "produces": ["subtotal"],
+                        },
+                        {"objective": "Echo hello", "intents": ["echo text"]},
+                        {
+                            "objective": "Add one",
+                            "intents": ["second addition"],
+                            "consumes": ["subtotal"],
+                            "produces": ["total"],
+                        },
+                        {
+                            "objective": "Verify total",
+                            "intents": ["equality check"],
+                            "consumes": ["total"],
+                        },
+                    ]
+                }
+            )
+        if request["objective"] == "Echo hello":
+            return message(separate)
+        assert request["objective"].splitlines() == [
+            "Calculate subtotal",
+            "Add one",
+            "Verify total",
+        ]
+        return message(chain)
+
+    async def search(intent, *, limit):
+        name = {
+            "first addition": "add",
+            "second addition": "add",
+            "echo text": "echo",
+            "equality check": "equals",
+        }[intent]
+        return [{"name": name}]
+
+    result = await formulate(
+        "Compute and verify the total. Separately echo hello.",
+        registry,
+        model=RunnableLambda(model),
+        search=search,
+    )
+    assert [entry["tree"] for entry in result.trees] == [chain, separate]
+
+
+@pytest.mark.anyio
+async def test_workers_using_the_same_action_repair_cross_assignment_output_duplication():
+    names = ["first_value", "second_value"]
+    leaves = {
+        name: {"type": "action", "name": "echo", "args": {"text": name}, "save_as": name}
+        for name in names
+    }
+    repaired = []
+
+    async def model(messages):
+        request = json.loads(messages[-1].text)
+        if "plan" in request:
+            return message(
+                {
+                    "assignments": [
+                        {"objective": name, "intents": ["echo a value"], "produces": [name]}
+                        for name in names
+                    ]
+                }
+            )
+        name = request["objective"]
+        other = next(n for n in names if n != name)
+        assert request["output_scope"] == {"assigned": [name], "other_assignments": [other]}
+        if name == names[0]:
+            if "validation_error" not in request:
+                return message({"type": "sequence", "children": list(leaves.values())})
+            assert (
+                "Output 'second_value' belongs to another assignment" in request["validation_error"]
+            )
+            repaired.append(name)
+        return message(leaves[name])
+
+    async def search(_intent, *, limit):
+        return [{"name": "echo"}]
+
+    result = await formulate(
+        "Save two independent echoes as first_value and second_value.",
+        default_registry(),
+        model=RunnableLambda(model),
+        search=search,
+    )
+    assert repaired == ["first_value"]
+    assert [entry["tree"] for entry in result.trees] == list(leaves.values())

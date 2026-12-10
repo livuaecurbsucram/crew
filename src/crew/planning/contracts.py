@@ -59,12 +59,18 @@ class PlanOutput(TypedDict):
     question: NotRequired[str]
 
 
+class OutputScope(TypedDict):
+    assigned: list[str]
+    other_assignments: list[str]
+
+
 class WorkerInput(TypedDict):
     index: int
     objective: str
     inputs: NotRequired[dict[str, JsonValue]]
     matches: NotRequired[list[IntentMatches]]
     plan_context: NotRequired[str]
+    output_scope: NotRequired[OutputScope]
 
 
 class Candidate(PlannedTree):
@@ -86,6 +92,8 @@ class SearchAssignment(BaseModel):
 
     objective: str = Field(min_length=1)
     intents: list[str] = Field(min_length=1)
+    produces: list[str] = Field(default_factory=list)
+    consumes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_intents(self) -> SearchAssignment:
@@ -99,6 +107,38 @@ class SearchAssignments(BaseModel):
 
     assignments: list[SearchAssignment] = Field(default_factory=list)
     question: str | None = Field(default=None, min_length=1)
+
+    def independent_groups(self) -> list[list[SearchAssignment]]:
+        """Keep all operations connected by a named intermediate result in one worker."""
+        producers: dict[str, set[int]] = {}
+        for index, entry in enumerate(self.assignments):
+            for name in entry.produces:
+                producers.setdefault(name, set()).add(index)
+
+        neighbors = [set() for _ in self.assignments]
+        for index, entry in enumerate(self.assignments):
+            for name in entry.consumes:
+                sources = producers.get(name, set())
+                if index not in sources and len(sources) == 1:
+                    (producer,) = sources
+                    neighbors[index].add(producer)
+                    neighbors[producer].add(index)
+
+        groups = []
+        visited = set()
+        for index in range(len(neighbors)):
+            if index in visited:
+                continue
+            component = set()
+            pending = [index]
+            while pending:
+                current = pending.pop()
+                if current not in component:
+                    component.add(current)
+                    pending.extend(neighbors[current] - component)
+            visited.update(component)
+            groups.append([self.assignments[i] for i in sorted(component)])
+        return groups
 
     @model_validator(mode="after")
     def check_response(self) -> SearchAssignments:
