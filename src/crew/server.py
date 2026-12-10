@@ -18,6 +18,7 @@ from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
 from crew.builtins import default_registry
+from crew.channels import Channels, register_channel_actions
 from crew.embeddings import DMREmbedder, Embedder
 from crew.execution_graph import ExecutionOutcome, build_execution_graph, execute_tree
 from crew.external import make_provider_socket, register_external_routes
@@ -25,6 +26,7 @@ from crew.formulation import FormulationResult
 from crew.formulation import formulate as formulate_plan
 from crew.planning import DMR_BASE_URL, DMR_MODEL, make_dmr_model, make_dmr_reviewer
 from crew.planning.contracts import ChatModel, TreeReviewer
+from crew.planning.syntax import TREE_SYNTAX_GUIDE
 from crew.provider import PROVIDER_PATH
 from crew.registry import ActionRegistry
 from crew.runtime import CrewRuntime
@@ -78,11 +80,10 @@ def create_server(
 ) -> FastMCP:
     """Create a server with one in-memory action catalog and invocation store."""
     storage = Storage(embedder if embedder is not None else DMREmbedder.from_env())
-    runtime = CrewRuntime(
-        registry if registry is not None else default_registry(),
-        storage,
-        invocation_timeout=invocation_timeout,
-    )
+    channels = Channels(storage)
+    actions = registry.copy() if registry is not None else default_registry()
+    register_channel_actions(actions, channels)
+    runtime = CrewRuntime(actions, storage, invocation_timeout=invocation_timeout)
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
@@ -93,11 +94,18 @@ def create_server(
         "crew",
         version=version("crew"),
         lifespan=lifespan,
-        provider_socket=make_provider_socket(runtime, registration_token=registration_token),
+        provider_socket=make_provider_socket(
+            runtime, registration_token=registration_token, channels=channels
+        ),
     )
     server.add_middleware(ExecutionValidation(runtime))
     server.add_extension(TasksExtension(url="memory://"))
     register_external_routes(server, runtime, registration_token=registration_token)
+
+    @server.resource("crew://behavior-tree-syntax", mime_type="text/plain")
+    def behavior_tree_syntax() -> str:
+        """Guide for translating requests into Crew control flow and JSON trees."""
+        return TREE_SYNTAX_GUIDE
 
     @server.tool
     async def search(query: str, limit: Annotated[int, Field(ge=1)] = 10) -> list[dict[str, Any]]:

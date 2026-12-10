@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import secrets
 from collections.abc import Awaitable, Callable
 from ipaddress import ip_address
@@ -19,6 +20,7 @@ from starlette.requests import HTTPConnection, Request
 from starlette.responses import JSONResponse, Response
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from crew.channels import DEFAULT_RECEIVE_SECONDS, ChannelName, Channels, ReceiveSeconds
 from crew.registry import external_schema_validator
 from crew.runtime import CrewRuntime, ProviderConnection, ProviderDeliveryConflict
 
@@ -79,8 +81,33 @@ class SocketFailure(SocketResult, ActionFailure):
     pass
 
 
+type ChannelRequestId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class SocketChannelRequest(ProviderModel):
+    request_id: ChannelRequestId
+    channel: ChannelName
+
+
+class SocketChannelSend(SocketChannelRequest):
+    type: Literal["channel_send"]
+    value: JsonValue
+
+
+class SocketChannelReceive(SocketChannelRequest):
+    type: Literal["channel_receive"]
+    timeout_seconds: ReceiveSeconds = DEFAULT_RECEIVE_SECONDS
+
+
+class SocketChannelCancel(ProviderModel):
+    type: Literal["channel_cancel"]
+    request_id: ChannelRequestId
+
+
 _completion = TypeAdapter(ProducedOutput | ActionFailure)
-_socket_completion = TypeAdapter(SocketOutput | SocketFailure)
+_socket_message = TypeAdapter(
+    SocketOutput | SocketFailure | SocketChannelSend | SocketChannelReceive | SocketChannelCancel
+)
 
 
 class ProviderRequestError(Exception):
@@ -284,10 +311,30 @@ async def _receive_text(socket: WebSocket) -> str:
     return text
 
 
+def _channel_request_id(raw: str) -> str | None:
+    try:
+        message = json.loads(raw)
+    except ValueError, RecursionError:
+        return None
+    if not isinstance(message, dict) or message.get("type") not in (
+        "channel_send",
+        "channel_receive",
+        "channel_cancel",
+    ):
+        return None
+    request_id = message.get("request_id")
+    return request_id if isinstance(request_id, str) and 1 <= len(request_id) <= 128 else None
+
+
 async def _provider_exchange(
-    socket: WebSocket, runtime: CrewRuntime, provider: str, connection: ProviderConnection
+    socket: WebSocket,
+    runtime: CrewRuntime,
+    provider: str,
+    connection: ProviderConnection,
+    channels: Channels | None,
 ) -> None:
     send_lock = asyncio.Lock()
+    channel_tasks: dict[str, asyncio.Task[None]] = {}
 
     async def send(message: dict) -> None:
         async with send_lock:
@@ -303,12 +350,55 @@ async def _provider_exchange(
                     break
                 await send(message)
 
-    async def receive_results() -> None:
+    async def channel_error(request_id: str, code: int, message: str) -> None:
+        await send({"type": "error", "request_id": request_id, "code": code, "message": message})
+
+    async def run_channel(request: SocketChannelSend | SocketChannelReceive) -> None:
+        if channels is None:
+            await channel_error(request.request_id, 404, "Provider channels are unavailable")
+            return
+        try:
+            if isinstance(request, SocketChannelSend):
+                message = await channels.send(request.channel, request.value)
+            else:
+                message = await channels.receive(
+                    request.channel, timeout_seconds=request.timeout_seconds
+                )
+        except ValueError as exc:
+            await channel_error(request.request_id, 422, str(exc))
+        else:
+            await send(
+                {"type": "channel_result", "request_id": request.request_id, "message": message}
+            )
+
+    async def receive_messages(tasks: asyncio.TaskGroup) -> None:
         while True:
+            raw = None
             try:
-                response = _socket_completion.validate_json(await _receive_text(socket))
+                raw = await _receive_text(socket)
+                response = _socket_message.validate_json(raw)
             except ValueError as exc:
-                await send({"type": "error", "code": 422, "message": str(exc)})
+                request_id = _channel_request_id(raw) if raw is not None else None
+                if request_id is None:
+                    await send({"type": "error", "code": 422, "message": str(exc)})
+                else:
+                    await channel_error(request_id, 422, str(exc))
+                continue
+
+            if isinstance(response, SocketChannelCancel):
+                if task := channel_tasks.get(response.request_id):
+                    task.cancel()
+                continue
+            if isinstance(response, SocketChannelSend | SocketChannelReceive):
+                request_id = response.request_id
+                if request_id in channel_tasks:
+                    await channel_error(request_id, 409, "Channel request is already pending")
+                else:
+                    task = tasks.create_task(run_channel(response))
+                    channel_tasks[request_id] = task
+                    task.add_done_callback(
+                        lambda _, request_id=request_id: channel_tasks.pop(request_id, None)
+                    )
                 continue
 
             invocation_id = response.id
@@ -331,20 +421,25 @@ async def _provider_exchange(
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(dispatch())
             try:
-                await receive_results()
+                await receive_messages(tasks)
             except WebSocketDisconnect:
                 pass
             finally:
                 # Let any claim already in the database finish so it can be settled on disconnect.
                 connection.stop()
+                for task in channel_tasks.values():
+                    task.cancel()
     except* WebSocketDisconnect:
         pass
 
 
 def make_provider_socket(
-    runtime: CrewRuntime, *, registration_token: str | None = None
+    runtime: CrewRuntime,
+    *,
+    registration_token: str | None = None,
+    channels: Channels | None = None,
 ) -> Callable[[WebSocket], Awaitable[None]]:
-    """Build the long-lived provider route for registration and pushed invocations."""
+    """Build the provider route for registration, pushed invocations, and channels."""
 
     async def provider_socket(socket: WebSocket) -> None:
         await socket.accept()
@@ -361,7 +456,7 @@ def make_provider_socket(
                 try:
                     async with runtime.connect_provider(provider) as connection:
                         await socket.send_json({"type": "registered", **reply})
-                        await _provider_exchange(socket, runtime, provider, connection)
+                        await _provider_exchange(socket, runtime, provider, connection, channels)
                 except ProviderDeliveryConflict as exc:
                     raise ProviderRequestError(409, str(exc)) from exc
             except ProviderRequestError as exc:

@@ -1,17 +1,24 @@
-"""Action catalog and invocation state in an embedded SurrealDB database."""
+"""Action catalog, invocation state, and channel messages in embedded SurrealDB."""
 
 import asyncio
 import json
 import math
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, TypedDict
 from uuid import uuid7
 
+from pydantic import JsonValue
 from surrealdb import AsyncSurreal, RecordID
 
 from crew.embeddings import Embedder
 
 _ACTION_FIELDS = "provider_id, name, description, input_schema, output_schema"
+
+
+class ChannelMessage(TypedDict):
+    id: str
+    channel: str
+    value: JsonValue
 
 
 def _encode_json(value: Any) -> str:
@@ -44,8 +51,10 @@ class Storage:
                 "DEFINE TABLE crew_provider SCHEMALESS;"
                 "DEFINE TABLE crew_action SCHEMALESS;"
                 "DEFINE TABLE crew_invocation SCHEMALESS;"
+                "DEFINE TABLE crew_channel_message SCHEMALESS;"
                 "DEFINE INDEX crew_invocation_queue ON crew_invocation"
                 " FIELDS provider_id, status, created_at;"
+                "DEFINE INDEX crew_channel_queue ON crew_channel_message FIELDS channel;"
                 "DEFINE INDEX crew_action_semantics ON crew_action FIELDS embedding"
                 f" HNSW DIMENSION {self._embedder.dimension} DIST COSINE TYPE F32;"
             )
@@ -156,6 +165,31 @@ class Storage:
         for match in matches:
             match["score"] = 1.0 - match.pop("distance")
         return [_decode_action(match) for match in matches]
+
+    async def enqueue_channel(self, channel: str, value: JsonValue) -> ChannelMessage:
+        encoded = _encode_json(value)
+        async with self._write_lock:
+            # UUIDv7 preserves insertion order, including writes in the same millisecond.
+            id = uuid7().hex
+            await self._read(
+                "CREATE $id SET channel = $channel, value = $value",
+                id=RecordID("crew_channel_message", id),
+                channel=channel,
+                value=encoded,
+            )
+        return {"id": id, "channel": channel, "value": json.loads(encoded)}
+
+    async def pop_channel(self, channel: str) -> ChannelMessage | None:
+        async with self._write_lock:
+            rows = await self._read(
+                "DELETE (SELECT VALUE id FROM crew_channel_message WHERE channel = $channel"
+                " ORDER BY id LIMIT 1) RETURN BEFORE",
+                channel=channel,
+            )
+        if not rows:
+            return None
+        row = rows[0]
+        return {"id": row["id"].id, "channel": channel, "value": json.loads(row["value"])}
 
     async def enqueue(
         self, provider_id: str, action: str, inputs: dict, *, invocation_id: str | None = None

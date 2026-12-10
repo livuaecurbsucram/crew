@@ -23,7 +23,8 @@ _REVIEW_PROMPT = """Review whether this validated Crew behavior tree carries out
 given objective. The user payload contains the assigned objective and the actual
 tree. Use action_catalog when present to understand what each named action does.
 Use plan_context when present to verify the exact names and constraints for this
-objective, and leave out the work covered by other objectives.
+objective. A tree with an extra operation outside this objective fails review,
+even if that operation appears elsewhere in plan_context.
 A JSON object containing "$input" refers to a named input. A JSON object
 containing "$output" refers to the entire result of an earlier action with that
 save_as name. Compare leaf arguments, execution order, and conditions with the

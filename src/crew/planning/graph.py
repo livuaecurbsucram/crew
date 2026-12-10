@@ -47,6 +47,12 @@ _CHAT_SUPERVISOR_PROMPT = """Turn a chat user's request into assignments for Cre
 behavior-tree planners. Each assignment describes an independent goal. Keep
 dependent steps together in one objective, preserve the order and all named
 inputs or outputs, and retain concrete constraints from the user.
+Assign each requested operation and its named output to one objective. For
+example, counting open tickets and independently listing release tags are two
+objectives. Put only the ticket count in the first and only the tags in the second.
+If the user asks for independent trees joined by a named channel, create
+separate sender and receiver assignments and copy the exact channel name
+into both objectives. Use search intents for sending and receiving channel messages.
 For each operation in an objective give one short search intent describing
 what a suitable action does, including its subject domain. Use descriptive
 phrases and omit literal input values and identifiers from search intents.

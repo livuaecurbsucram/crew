@@ -79,6 +79,44 @@ with `"save_as": "total"` publishes its successful result in the graph’s
 Parallel branches can share inputs and previous results. Their named outputs
 become available after the parallel node completes.
 
+## Channels between trees
+
+Submit each tree as its own MCP `execute` task. One tree can wait on a channel
+while another sends data. Channels are FIFO queues in the server's embedded
+in-memory SurrealDB instance and last for the life of the Crew process. A
+receive removes at most one message. When several receivers wait on the same
+channel, each message goes to one receiver.
+
+A receiver can start first. Give this root to `execute` and keep its task ID.
+
+```json
+{
+  "type": "action",
+  "name": "channel_receive",
+  "args": {"channel": "editorial-drafts", "timeout_seconds": 15},
+  "save_as": "received_draft"
+}
+```
+
+Submit a second task with this sender root.
+
+```json
+{
+  "type": "action",
+  "name": "channel_send",
+  "args": {"channel": "editorial-drafts", "value": {"title": "Weekly summary"}}
+}
+```
+
+The receiver returns an envelope with `id`, `channel`, and `value`. A receive
+returns `null` when its wait expires. Use `timeout_seconds: 0` for an immediate
+check. Each tree keeps its own named outputs.
+
+The `crew://behavior-tree-syntax` MCP resource explains when to use sequence,
+selector, parallel, retry, timeout, and input and output references. The planning
+workers use the same guide. Ask `formulate` for separate sender and receiver
+trees and give them the same channel name.
+
 ## External providers
 
 Crew stores external action definitions and invocation state in embedded
@@ -149,6 +187,36 @@ delivery for its provider. Providers register again after the Crew process
 restarts. Set `CREW_EMBEDDING_MODEL`, `CREW_EMBEDDING_URL`, and
 `CREW_EMBEDDING_DIMENSION` to use another Docker Model Runner embedding model.
 
+A connected provider can also call `await provider.channel_send(name, value)`
+and `await provider.channel_receive(name, timeout_seconds=15)`. The same queues
+are shared with behavior-tree actions, and a receive can wait while the socket
+handles other invocations.
+
+| Sender | Type | Fields |
+| --- | --- | --- |
+| Provider | `channel_send` | `request_id`, `channel`, and `value`. |
+| Provider | `channel_receive` | `request_id`, `channel`, and optional `timeout_seconds`. |
+| Provider | `channel_cancel` | The `request_id` of a pending receive. |
+| Crew | `channel_result` | The `request_id` and `message` envelope, or `null` after a receive timeout. |
+| Crew | `error` | The `request_id`, numeric `code`, and error `message` for a rejected channel request. |
+
+Use a distinct `request_id` for each outstanding request. A cancellation has
+no separate acknowledgement.
+
+## Local host inventory
+
+The dynamic inventory provider reads the host operating system's interface
+table and assigned IPv4 and IPv6 addresses. Start Crew and run the example in a
+separate terminal.
+
+```sh
+uv run python examples/network_inventory.py --url http://127.0.0.1:8000
+```
+
+Use `list_local_interfaces` for the interface names or
+`list_local_ip_addresses` for structured addresses with their interface names.
+Both actions use an empty `args` object.
+
 ## Plan with Docker Model Runner
 
 With Docker Model Runner's host endpoint enabled and
@@ -186,6 +254,8 @@ CREW_TEST_DMR=1 uv run --locked pytest
 The live suite registers 256 test-only actions across 16 operational areas
 over WebSocket. It checks top-one, top-three, and top-six retrieval on 64
 held-out intents paired with near matches. Two chat-style plans exercise MCP
-formulation, task execution, and combined results. Use
+formulation, task execution, and combined results. Live chat cases also cover
+an ambiguous request, conditional editorial approval, a channel handoff between
+separately started tasks, and the local inventory provider. Use
 `CREW_TEST_DMR=1 uv run --locked pytest -s tests/test_retrieval_benchmark.py`
 to print the retrieval metrics.
